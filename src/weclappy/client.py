@@ -21,8 +21,9 @@ from typing import Any, Literal, overload
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 
-from ._connections import AbandonableAdapter
+from ._connections import LoadConnections
 from .concurrency import ConcurrencyController, ConcurrencySettings, Signal
 from .entity import JsonDict, WeclappEntity, WeclappResponse
 from .errors import (
@@ -230,8 +231,9 @@ class Weclapp:
         on_response: Hook called with :class:`~weclappy.metrics.RequestMetrics`
             after every physical attempt, including failed ones.
         user_agent: ``User-Agent`` header; defaults to ``weclappy/<version>``.
-        pool_connections: Connection pools kept by the default adapter.
-        pool_maxsize: Connections per pool kept by the default adapter.
+        pool_connections: Connection pools kept by the default adapter and by each
+            :meth:`iter_id_ranges` load.
+        pool_maxsize: Connections per pool, likewise.
         slow_threshold_ms: Successful requests at or above this duration log as slow.
     """
 
@@ -330,10 +332,14 @@ class Weclapp:
         if self.request_timeout_ms is not None:
             default_headers["X-Weclapp-Request-Timeout-Ms"] = str(self.request_timeout_ms)
         self.session.headers.update(default_headers)
+        self._pool_sizes = (pool_connections, pool_maxsize)
+        self._adapter: HTTPAdapter | None = None
+        self._loads: set[LoadConnections] = set()
+        """Connections of the running :meth:`iter_id_ranges` loads."""
         if self._owns_session:
             # The adapter never retries: urllib3 cannot see the HTTP method's
             # semantics, so every retry decision lives in _send().
-            adapter = AbandonableAdapter(
+            adapter = HTTPAdapter(
                 max_retries=0,
                 pool_connections=pool_connections,
                 pool_maxsize=pool_maxsize,
@@ -341,6 +347,7 @@ class Weclapp:
             )
             self.session.mount("http://", adapter)
             self.session.mount("https://", adapter)
+            self._adapter = adapter
 
     # ------------------------------------------------------------ constructors
     @classmethod
@@ -356,6 +363,8 @@ class Weclapp:
         """Release pooled connections and, for an owned controller, wake its waiters."""
         if self._owns_session:
             self.session.close()
+        for connections in self._loads.copy():
+            connections.close()
         if self._owns_controller:
             self.concurrency.close()
 
@@ -1355,7 +1364,8 @@ class Weclapp:
             resume: Checkpoint of the last stored block of the same query.
             budget: Hard limit on requests and time, shareable between loads. Every
                 run confirms at least one block with 4 requests, or 6 if the server
-                sends shorter pages than requested. Rereads cost extra, see the README.
+                sends shorter pages than requested, as long as pages and blocks fit
+                into the byte limits. Otherwise it takes more, see the README.
             on_rate_limit: ``"retry"`` follows the client's retry policy, ``"raise"``
                 ends the load at the first 429 with
                 :attr:`WeclappRateLimitError.wait_seconds`.
@@ -1400,7 +1410,22 @@ class Weclapp:
         guard = ReadGuard(budget, max_response_bytes, on_rate_limit)
         after = 0 if resume is None else resume.after
         loader = RangeLoader(self, query, guard, after)
-        return loader.run(finished=resume is not None and resume.complete)
+        return self._run_load(loader, guard, finished=resume is not None and resume.complete)
+
+    def _run_load(
+        self, loader: RangeLoader, guard: ReadGuard, *, finished: bool
+    ) -> Generator[RangeBlock]:
+        """Run a load on connections of its own and close them at its end."""
+        if self._adapter is None:
+            yield from loader.run(finished=finished)
+            return
+        connections = guard.connections = LoadConnections(self._adapter, *self._pool_sizes)
+        self._loads.add(connections)
+        try:
+            yield from loader.run(finished=finished)
+        finally:
+            self._loads.discard(connections)
+            connections.close()
 
     # ------------------------------------------------- unofficial read endpoints
     @overload

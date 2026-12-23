@@ -22,8 +22,9 @@ Proposed version: 1.1.0. Additive only; existing calls behave as in 1.0.1.
 - With large records, `iter_id_ranges` runs fewer ranges at once instead of
   cutting smaller blocks, so the number of requests stays nearly the same.
 - A server that refuses high page numbers leads to smaller blocks.
-- The client's own session shuts down requests that a time limit has ended, so
-  no threads or connections stay behind.
+- Each `iter_id_ranges` load uses connections of its own and shuts them down at
+  its time limit, so no threads or connections stay behind and no other request
+  is touched. A caller-owned `session=` is used as it is.
 - Checkpoints carry a version and a checksum; damaged ones are refused.
 - `RangeBlock`, `RangeCheckpoint`, `WeclappRangeError`,
   `WeclappBudgetExceededError` and `WeclappResponseTooLargeError`. Errors of

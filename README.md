@@ -423,11 +423,18 @@ may change between runs.
   four. For larger loads see the table below.
 - Every run confirms at least one block, and so makes progress, if its budget
   allows 4 requests, or 6 if the server sends shorter pages than requested.
-  This holds while the data of that block does not change and the run has the
-  budget to itself. Retries cost extra. So does every halving of a page that
-  exceeds a size limit: with `page_size=1000` up to 9 more requests, so 15 are
-  enough even if only a single record fits into `max_response_bytes`. A run
-  starts at `page_size` again, so choose a smaller one for such records.
+  Conditions: a page of `page_size` records fits into `max_response_bytes`, and
+  `block_rows` records fit into half of `max_buffered_bytes` (with the defaults:
+  records of up to about 3 KB). The data of that block does not change, the run
+  has the budget to itself, and nothing has to be retried.
+- If pages or blocks do not fit, the load cuts them smaller and reads again.
+  There is no fixed smallest budget then; it depends on the data. Measured with
+  a simulated server, `page_size=1000`, records between about 20 and 420 bytes
+  in random order, and either `max_response_bytes` or half of
+  `max_buffered_bytes` just large enough for 1 to 30 of the largest records: up
+  to 52 requests for one block. Every run starts at `page_size` again, so choose
+  `page_size` and `block_rows` that fit. If a run uses up its budget without
+  delivering a block, the next one needs a larger budget.
 - `max_buffered_bytes` is split in two halves: one for the next block, one for
   all later ones together. A page that does not fit is cut off on arrival and
   read again in smaller pages. While that happens, each of the `parallel`
@@ -491,15 +498,31 @@ headers are still missing. At the time limit the load ends in any case, and the
 slots of the concurrency controller are free at once.
 
 - With the client's own session the connection is shut down at the limit and
-  its thread ends right away. Only a connection that is still being opened
-  lasts until the connect timeout, which is cut to the remaining time; a slow
-  name lookup is limited by the operating system alone.
-- With a caller-owned `session=` this is not possible. Each load that hits the
-  limit can leave up to `parallel` threads and connections behind. They end when
-  the server finishes the headers, closes the connection, or is silent for
-  longer than the read timeout, which is cut to the remaining time as well.
-  A server that keeps trickling headers can hold them longer, and
+  its thread ends right away, also behind an HTTP or SOCKS proxy. Only a
+  connection that is still being opened lasts longer: each step of that is
+  limited by the connect timeout, which is cut to the remaining time, and a slow
+  name lookup by the operating system alone. Such a connection is closed as soon
+  as it is open, without sending the request.
+- With a caller-owned `session=`, or an adapter you mounted on `client.session`,
+  this is not possible, because weclappy does not replace your connections. Each
+  load that hits the limit can leave up to `parallel` threads and connections
+  behind. They end when the server finishes the headers, closes the connection,
+  or is silent for longer than the read timeout, which is cut to the remaining
+  time as well. A server that keeps trickling headers can hold them longer, and
   `client.close()` does not close a session it does not own.
+
+**Connections.** Every load opens connections of its own and closes them at its
+end. It shares them neither with other calls of the client nor with another load
+that runs at the same time, so a time limit never interrupts a request outside
+its load. Headers, cookies, authentication, TLS verification, proxies, timeouts
+and retries are those of the client; `pool_connections` and `pool_maxsize` apply
+to each load. `client.close()` also closes the connections of loads that are
+still running or were left unfinished.
+
+A caller-owned `session=` is used exactly as it is, with its own adapters and
+connections. Loads then share them with everything else that uses the session,
+and nothing is ever shut down at a time limit. The same holds for an adapter you
+mounted on `client.session` yourself.
 
 See [`examples/export_with_id_ranges.py`](https://github.com/Wals-pro/weclappy/blob/main/examples/export_with_id_ranges.py)
 for a resumable export into SQLite.
@@ -911,8 +934,8 @@ All arguments after `api_key` are keyword-only.
 | `before_request` | `None` | Hook called with `OutgoingRequest` before every attempt. |
 | `on_response` | `None` | Hook called with `RequestMetrics` after every attempt. |
 | `user_agent` | `weclappy/<version>` | `User-Agent` header. |
-| `pool_connections` | `100` | Connection pools of the default adapter. |
-| `pool_maxsize` | `100` | Connections per pool of the default adapter. |
+| `pool_connections` | `100` | Connection pools of the default adapter, and of each `iter_id_ranges` load. |
+| `pool_maxsize` | `100` | Connections per pool, likewise. |
 | `slow_threshold_ms` | `2000` | Requests at or above this duration log as `[API_SLOW]` and count as slow. |
 
 `ConcurrencySettings` (for a custom controller): `max_concurrency=10`,

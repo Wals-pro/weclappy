@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, cast
 import requests
 from urllib3.exceptions import DecodeError, HTTPError, ReadTimeoutError
 
-from ._connections import Attempt
+from ._connections import Attempt, LoadConnections
 from .concurrency import ConcurrencyController, Permit
 from .entity import JsonDict
 from .errors import (
@@ -315,6 +315,8 @@ class ReadGuard:
         self._halted = threading.Event()
         self._closed = False
         self.lanes = threading.local()
+        self.connections: LoadConnections | None = None
+        """Connections of this load alone; ``None`` leaves them to a caller-owned session."""
 
     def halt(self, reason: WeclappRateLimitError) -> None:
         """Let running requests finish, but start no further one."""
@@ -378,11 +380,17 @@ class ReadGuard:
         weighing = lane if lane is not None and lane.weighs else None
 
         def attempt() -> requests.Response:
-            response = session.request(method, url, **options)
+            own = self.connections
+            sender = session if own is None else own.session_for(session, url)
             try:
-                body = self._body(response, weighing)
+                response = sender.request(method, url, **options)
+                try:
+                    body = self._body(response, weighing)
+                finally:
+                    response.close()
             finally:
-                response.close()
+                if own is not None:
+                    own.release()
             # The attributes requests itself sets after reading a body.
             response._content = body
             response._content_consumed = True  # type: ignore[attr-defined]
@@ -397,7 +405,8 @@ class ReadGuard:
         every byte. Headers that trickle in, or a body that stalls after late headers,
         would outlast any budget, so with a time limit a helper thread does the work.
         At the limit its connection is shut down, which ends the thread. That needs the
-        client's own session; with another one the thread stays until the server lets go.
+        connections of the load; with a caller-owned session or adapter the thread stays
+        until the server lets go.
         """
         left = None if self.budget is None else self.budget.seconds_left
         if left is None:
