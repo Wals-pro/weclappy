@@ -33,6 +33,9 @@ print(orders[0].customer.name)  # customerId resolves to the referenced party
   pages exist, fetches the rest concurrently in page order, sorts by `id` by
   default and raises on duplicates or a shortfall. `iter_keyset` streams exports
   that never lose a row. `max_records` refuses runaway reads before they start.
+- **Parallel exports you can resume.** `iter_id_ranges` reads several id ranges
+  at once, confirms each one by counting before and after, and yields finished
+  blocks with a checkpoint. Requests and run time have hard limits.
 - **Batching the way weclapp recommends.** `get_by_ids` and
   `get_all(strategy="ids")` read ids first and then rows in `id-in` chunks sized
   from sandbox measurements (500 ids, 8 KB URLs). 3,721 articles in 0.6 s with
@@ -339,6 +342,87 @@ makes it the right iterator for long exports and reports. `params` must not
 contain `page`, `sort`, `orderBy` or `id-gt`; `id` must be in the projection.
 Pass `start_after="<id>"` to resume an interrupted export.
 
+### `iter_id_ranges`
+
+For large exports that should run in parallel, survive an interruption and
+prove that nothing is missing:
+
+```python
+import time
+
+from weclappy import RangeCheckpoint, RequestBudget
+
+end = int(time.time() * 1000) - 60_000  # one minute ago
+saved = load_checkpoint()  # your storage; None on the first run
+
+for block in client.iter_id_ranges(
+    "article",
+    {"active-eq": "true"},
+    properties=["articleNumber", "name"],
+    window=(None, end),
+    parallel=4,
+    resume=RangeCheckpoint.from_json(saved) if saved else None,
+    budget=RequestBudget(max_requests=2_000, max_seconds=600),
+):
+    store(block.rows, block.checkpoint.to_json())  # one transaction
+```
+
+**What a block guarantees.** Its id range was counted, read page by page and
+counted again, and both counts matched the rows. If they do not match, the
+range is split and read again; after `range_attempts` rounds the load raises
+`WeclappRangeError`. Blocks arrive in ascending id order without gaps or
+duplicates. The load is finished only when a block with `complete=True` has
+arrived. Every other end is an exception, and the confirmed blocks before it
+have already been delivered. The last block can be empty.
+
+**Choose the window.** `window=(begin, end)` filters `lastModifiedDate` (or
+`window_field`) in epoch milliseconds, both ends inclusive. With an `end`
+slightly in the past, records can only leave the matching set while you read,
+never join it, so equal counts prove that it did not change. Without an `end`,
+a record that appears and another that disappears between the counts can cancel
+each other out. A record changed during the load leaves the window; pick it up
+with a next window that begins at the old `end`. Records deleted after their
+block was delivered are not reported; reconcile deletions separately.
+
+**Resume.** Store the rows and `block.checkpoint` in one transaction and pass
+the checkpoint back as `resume=`. It belongs to exactly one query: tenant,
+entity, filters, projection and window must be the same, so store the window
+too. A foreign checkpoint raises `ValueError`. `parallel`, `page_size` and
+`block_rows` may change between runs.
+
+**Limits.** All of them are set by the caller:
+
+| Argument | Default | Effect |
+| --- | --- | --- |
+| `parallel` | `4` | Ranges read at once; the client's adaptive controller may allow fewer. |
+| `page_size` | `1000` | Records per request; halved when a response is too large. |
+| `block_rows` | `5000` | Most records in one block. |
+| `budget` | `None` | `RequestBudget(max_requests=, max_seconds=)`. Counts, repeated reads and retries are charged too, across all threads. One budget can serve several loads. |
+| `on_rate_limit` | `"retry"` | `"raise"` ends the load at the first 429; `exc.wait_seconds` says how long to wait. |
+| `max_response_bytes` | 16 MiB | Largest response body after decompression; reading stops there. |
+| `max_buffered_bytes` | 64 MiB | Response bytes held for ranges that are not yet delivered. Parsed Python objects take more memory than that. |
+| `range_attempts` | `5` | Reads of one range before the load gives up. |
+
+- An empty result costs one request, a small one three. A run needs a budget
+  of at least 5 requests to make progress.
+- `max_seconds` counts from the creation of the `RequestBudget`. Read timeouts
+  are shortened to the time left. Leaving the loop early waits for requests
+  that are already running.
+- A 429 pauses every thread, as for all other reads. `on_rate_limit="raise"`
+  affects only 429; 5xx and network failures still follow the `RetryPolicy`.
+- A caller-owned `session=` works as usual. Its adapters must not retry on
+  their own: such retries are invisible to the budget.
+- Rows are plain dicts as weclapp sends them, with custom attributes still in
+  `customAttributes`. `id` and the window field are always part of the
+  projection. Paging, sorting, id bounds, `additionalProperties` and
+  `includeReferencedEntities` are refused in `params`.
+- Errors raised by this method name the entity and status, never filter
+  values, record contents or credentials. The loggers of `urllib3` print full
+  URLs at `DEBUG` level, so keep them at `INFO` or above.
+
+See [`examples/export_with_id_ranges.py`](https://github.com/Wals-pro/weclappy/blob/main/examples/export_with_id_ranges.py)
+for a resumable export into SQLite.
+
 ### `count`
 
 ```python
@@ -632,8 +716,8 @@ weclappy logs through the standard `logging` module under the names
 | `[API_QUEUE]` | INFO | `wait_ms`, wait reason, correlation id |
 
 Log records and metrics never contain the API key, query strings or bodies.
-Exception messages do include up to 4000 characters of the error response
-body, and an exception's `response.request.headers` still carries the
+Exception messages (except those of `iter_id_ranges`) do include up to 4000
+characters of the error response body, and an exception's `response.request.headers` still carries the
 `AuthenticationToken` header. Do not serialise raw `requests` objects into
 error reporters.
 
@@ -682,6 +766,7 @@ client = Weclapp.for_tenant(
 ```text
 WeclappError
 ├── WeclappConcurrencyTimeoutError     no read permit before the client timeout
+├── WeclappBudgetExceededError         RequestBudget used up: .limit is "requests" or "seconds"
 └── WeclappAPIError                    any failed request (response attached when there is one)
     ├── WeclappTransportError          no response: .request_sent, .outcome_unknown
     ├── WeclappRateLimitError          429 (reads: after the rate-limit budget)
@@ -691,7 +776,9 @@ WeclappError
     ├── WeclappRequestTimeoutError     400 request_timeout
     ├── WeclappAuthenticationError     401, 403
     ├── WeclappRedirectError           3xx (never followed)
+    ├── WeclappResponseTooLargeError   body above max_response_bytes: .limit
     └── WeclappPaginationError         duplicate ids, shortfall, max_records exceeded
+        └── WeclappRangeError          iter_id_ranges could not confirm a range
 ```
 
 `except WeclappAPIError` still catches everything request-related. Every

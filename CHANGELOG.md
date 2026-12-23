@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+Proposed version: 1.1.0. Additive only; existing calls behave as in 1.0.1.
+
+### Added
+- `Weclapp.iter_id_ranges()` reads id ranges in parallel, confirms each range
+  by counting before and after, and yields blocks in id order with a
+  checkpoint to resume from. Supports filters, projection, a fixed time window,
+  page size and a bounded read-ahead.
+- `RequestBudget`: a hard, thread-safe limit on requests and run time that
+  includes counts, repeated reads and retries.
+- `on_rate_limit="raise"` ends such a load at the first 429 instead of
+  retrying; `WeclappRateLimitError.wait_seconds` holds the waiting time.
+- Limits for the size of a response and for buffered responses.
+- `RangeBlock`, `RangeCheckpoint`, `WeclappRangeError`,
+  `WeclappBudgetExceededError` and `WeclappResponseTooLargeError`. Errors of
+  `iter_id_ranges` contain no filter values, record contents or credentials.
+- `examples/export_with_id_ranges.py`: a resumable export into SQLite.
+
 ### Changed
 - README links the release blog post (wals.pro) below the independence note.
 
