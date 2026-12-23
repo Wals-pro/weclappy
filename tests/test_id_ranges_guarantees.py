@@ -271,11 +271,15 @@ def test_budget_of_eleven_gets_through_a_table_with_two_densities(delay: float) 
 
 
 @pytest.mark.parametrize("delay", [0, 0.001])
-@pytest.mark.parametrize("cap", [None, 4])
-@pytest.mark.parametrize("most", [4, 5, *range(6, 60, 4), 23, 29, 59])
+@pytest.mark.parametrize(
+    ("most", "cap"),
+    [
+        # Six requests are the documented minimum when the server shortens pages.
+        *((most, None) for most in (4, 5, *range(6, 60, 4), 23, 29, 59)),
+        *((most, 4) for most in (*range(6, 60, 4), 23, 29, 59)),
+    ],
+)
 def test_every_run_confirms_a_block(most: int, cap: int | None, delay: float) -> None:
-    if cap and most < 6:
-        pytest.skip("six requests are needed when the server shortens pages")
     table = Table(half_dense(400), cap=cap, delay=delay)
     runs_until_complete(table, most, page_size=10, block_rows=50, parallel=4)
 
