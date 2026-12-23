@@ -130,7 +130,7 @@ def test_retries_and_counts_are_charged_to_the_budget(most: int) -> None:
 
 def test_one_budget_covers_several_loads_and_own_requests() -> None:
     client = client_for(FakeTenant({"article": make_rows(5), "unit": make_rows(5)}))
-    budget = RequestBudget(max_requests=7)
+    budget = RequestBudget(max_requests=9)
     budget.take()
     list(client.iter_id_ranges("article", budget=budget))
     list(client.iter_id_ranges("unit", budget=budget))
@@ -265,7 +265,7 @@ def test_caller_can_ask_for_an_end_with_waiting_time_instead_of_retries() -> Non
     lock, turn, refused = threading.Lock(), [0], threading.Event()
     late: list[str] = []
 
-    def limit(method: str, path: str, *_: Any) -> Outcome | None:
+    def limit(method: str, path: str, query: dict[str, str], _: Any) -> Outcome | None:
         if refused.is_set():
             late.append(path)
         with lock:
@@ -275,7 +275,7 @@ def test_caller_can_ask_for_an_end_with_waiting_time_instead_of_retries() -> Non
             # The refusal is processed while the other threads still wait for their answers.
             threading.Timer(0.1, refused.set).start()
             return Reply(429, headers={"Retry-After": "90"})
-        if number > 34:
+        if number > 34 and query.get("pageSize", "1") != "1":
             refused.wait(5)
         return None
 
@@ -378,11 +378,11 @@ def test_reading_stops_at_the_limit(status: int) -> None:
 
 
 def test_compressed_bodies_are_measured_after_decoding() -> None:
-    small = gzip.compress(json.dumps({"result": 0, "pad": "x" * 500_000}).encode())
+    small = gzip.compress(json.dumps({"result": [], "pad": "x" * 500_000}).encode())
     assert len(small) < 10_000
     with FakeWeclappServer() as server:
         reply = Reply(200, small, {"Content-Encoding": "gzip"}, "application/json")
-        server.tenant.script("GET", "article/count", reply, reply)
+        server.tenant.script("GET", "article", *[reply] * 12)
         client = Weclapp(server.base_url, TOKEN)
         [block] = client.iter_id_ranges("article")
         assert block.complete

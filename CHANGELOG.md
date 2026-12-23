@@ -11,14 +11,15 @@ Proposed version: 1.1.0. Additive only; existing calls behave as in 1.0.1.
 
 ### Added
 - `Weclapp.iter_id_ranges()` reads id ranges in parallel, confirms each range
-  by counting before and after, and yields blocks in id order with a
-  checkpoint to resume from. Supports filters, projection, a fixed time window,
-  page size and a bounded read-ahead.
+  by reading until nothing can follow and by counting before and after, and
+  yields blocks in id order with a checkpoint to resume from. Supports filters,
+  projection, a fixed time window, page size and a bounded read-ahead.
 - `RequestBudget`: a hard, thread-safe limit on requests and run time that
   includes counts, repeated reads and retries.
 - `on_rate_limit="raise"` ends such a load at the first 429 instead of
   retrying; `WeclappRateLimitError.wait_seconds` holds the waiting time.
-- Limits for the size of a response and for buffered responses.
+- Hard limits for the size of a response and for buffered responses.
+- Checkpoints carry a version and a checksum; damaged ones are refused.
 - `RangeBlock`, `RangeCheckpoint`, `WeclappRangeError`,
   `WeclappBudgetExceededError` and `WeclappResponseTooLargeError`. Errors of
   `iter_id_ranges` contain no filter values, record contents or credentials.

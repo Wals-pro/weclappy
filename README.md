@@ -367,28 +367,44 @@ for block in client.iter_id_ranges(
     store(block.rows, block.checkpoint.to_json())  # one transaction
 ```
 
-**What a block guarantees.** Its id range was counted, read page by page and
-counted again, and both counts matched the rows. If they do not match, the
-range is split and read again; after `range_attempts` rounds the load raises
+**What a block guarantees.** Its id range was counted, read and counted again,
+and both counts matched the rows. Reading goes on up to the upper id bound of
+the range or until a page comes back empty; a count or a short page never ends
+it, and neither does a count of zero. If the numbers do not match, the range is
+split and read again; after `range_attempts` rounds the load raises
 `WeclappRangeError`. Blocks arrive in ascending id order without gaps or
 duplicates. The load is finished only when a block with `complete=True` has
 arrived. Every other end is an exception, and the confirmed blocks before it
 have already been delivered. The last block can be empty.
 
 **Choose the window.** `window=(begin, end)` filters `lastModifiedDate` (or
-`window_field`) in epoch milliseconds, both ends inclusive. With an `end`
-slightly in the past, records can only leave the matching set while you read,
-never join it, so equal counts prove that it did not change. Without an `end`,
-a record that appears and another that disappears between the counts can cancel
-each other out. A record changed during the load leaves the window; pick it up
-with a next window that begins at the old `end`. Records deleted after their
-block was delivered are not reported; reconcile deletions separately.
+`window_field`) in epoch milliseconds, both ends inclusive. A finished load
+contains every record that matched the query from start to finish, with any
+window or none. What happens to records that start or stop matching meanwhile
+depends on the time field:
+
+| Window | Records that change during the load |
+| --- | --- |
+| `lastModifiedDate` with an `end` in the past | Can only leave the set, never join it. The next window picks them up. Precondition: every change that matters to your filters renews `lastModifiedDate`. |
+| `createdDate` or another field with an `end` in the past | An edit can move a record into or out of your filters. It may be missing or included, and the next window over the same field does not pick it up. Precondition for a stable set: the filters use only values that never change. |
+| No window, or only a `begin` | New and changed records may be missing or included. Precondition for a stable set: nobody writes during the load. |
+
+Let consecutive windows overlap, for example by five minutes: begin the next
+one a little before the old `end`. A record can become visible slightly after
+its timestamp, and without an overlap it would fall between two windows. Store
+rows by `id`, so that reading one twice does no harm. Records deleted after
+their block was delivered are not reported; reconcile deletions separately.
+With a window, a row without a timestamp in `window_field` raises
+`WeclappRangeError`.
 
 **Resume.** Store the rows and `block.checkpoint` in one transaction and pass
 the checkpoint back as `resume=`. It belongs to exactly one query: tenant,
 entity, filters, projection and window must be the same, so store the window
-too. A foreign checkpoint raises `ValueError`. `parallel`, `page_size` and
-`block_rows` may change between runs.
+too. A foreign checkpoint raises `ValueError`, and so does one that is damaged,
+mixed from two others or of an unknown version. The checksum finds accidents.
+It has no secret and does not protect against deliberate forgery, so keep
+checkpoints where only you can write. `parallel`, `page_size` and `block_rows`
+may change between runs.
 
 **Limits.** All of them are set by the caller:
 
@@ -396,18 +412,31 @@ too. A foreign checkpoint raises `ValueError`. `parallel`, `page_size` and
 | --- | --- | --- |
 | `parallel` | `4` | Ranges read at once; the client's adaptive controller may allow fewer. |
 | `page_size` | `1000` | Records per request; halved when a response is too large. |
-| `block_rows` | `5000` | Most records in one block. |
+| `block_rows` | `10000` | Most records in one block. Smaller blocks cost more requests: two per block. |
 | `budget` | `None` | `RequestBudget(max_requests=, max_seconds=)`. Counts, repeated reads and retries are charged too, across all threads. One budget can serve several loads. |
 | `on_rate_limit` | `"retry"` | `"raise"` ends the load at the first 429; `exc.wait_seconds` says how long to wait. |
 | `max_response_bytes` | 16 MiB | Largest response body after decompression; reading stops there. |
-| `max_buffered_bytes` | 64 MiB | Response bytes held for ranges that are not yet delivered. Parsed Python objects take more memory than that. |
+| `max_buffered_bytes` | 64 MiB | Most page bytes held for blocks that are not yet delivered, pages being received included. |
 | `range_attempts` | `5` | Reads of one range before the load gives up. |
 
-- An empty result costs one request, a small one three. A run needs a budget
-  of at least 5 requests to make progress.
-- `max_seconds` counts from the creation of the `RequestBudget`. Read timeouts
-  are shortened to the time left. Leaving the loop early waits for requests
-  that are already running.
+- An empty result costs three requests, one of up to `page_size` rows four.
+  100,000 rows cost about 122 with the defaults.
+- Every run confirms at least one block, and so makes progress, if its budget
+  allows 4 requests, or 6 if the server sends shorter pages than requested.
+  This holds while the data of that block does not change and the run has the
+  budget to itself. Retries and pages that have to be halved cost extra.
+- `max_buffered_bytes` is split in two halves: one for the next block, one for
+  all later ones together. A page that does not fit is cut off on arrival and
+  read again in smaller pages. While that happens, each of the `parallel`
+  requests can hold one more chunk of at most 64 KiB. A single record larger
+  than half the limit raises `WeclappResponseTooLargeError`. The limit counts
+  response bytes; parsed Python objects take more memory than that, and a block
+  you have received is no longer counted.
+- `max_seconds` counts from the creation of the `RequestBudget`. It also ends
+  requests whose headers or body stall or only trickle in. The connection of
+  such a request is closed by a background thread, at the latest when the
+  server is silent for longer than the read timeout. Leaving the loop early
+  stops running downloads, but waits for the headers of requests already sent.
 - A 429 pauses every thread, as for all other reads. `on_rate_limit="raise"`
   affects only 429; 5xx and network failures still follow the `RetryPolicy`.
 - A caller-owned `session=` works as usual. Its adapters must not retry on

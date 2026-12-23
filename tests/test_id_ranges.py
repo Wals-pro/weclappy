@@ -133,20 +133,20 @@ def test_filter_projection_window_and_page_size_reach_every_request() -> None:
         assert hit.query["group-eq"] == "1"
         assert hit.query["lastModifiedDate-ge"] == "1000"
         assert hit.query["lastModifiedDate-le"] == "500000"
-    pages = [h for h in tenant.hits if h.path == "article" and h.query["sort"] == "id"]
+    pages = [h for h in tenant.hits if h.path == "article" and h.query["pageSize"] != "1"]
     assert {h.query["pageSize"] for h in pages} == {"7"}
     assert {h.query["properties"] for h in pages} == {"id,name,lastModifiedDate"}
     assert {h.query["serializeNulls"] for h in pages} == {"true"}
     assert all("serializeNulls" not in h.query for h in tenant.hits_for("GET", "article/count"))
 
 
-def test_small_read_costs_three_requests_and_an_empty_one_a_single_count() -> None:
+def test_small_read_costs_four_requests_and_an_empty_one_three() -> None:
     tenant = FakeTenant({"article": sparse_rows(5), "unit": []})
     client = client_for(tenant)
     list(client.iter_id_ranges("article"))
-    assert len(tenant.hits) == 3
+    assert len(tenant.hits) == 4
     [block] = client.iter_id_ranges("unit")
-    assert (block.rows, block.complete, len(tenant.hits)) == ([], True, 4)
+    assert (block.rows, block.complete, len(tenant.hits)) == ([], True, 7)
 
 
 # ------------------------------------------------------------------ changing data
@@ -328,16 +328,16 @@ def test_unusable_count_is_never_taken_for_an_empty_table(body: Any) -> None:
         list(client_for(tenant).iter_id_ranges("article"))
 
 
-def test_ignored_descending_sort_is_reported() -> None:
+def test_ignored_page_size_is_reported() -> None:
     tenant = FakeTenant({"article": sparse_rows(100)})
 
-    def ascending(method: str, path: str, query: dict[str, str], body: Any) -> Outcome | None:
-        if query.get("sort") == "-id":
-            return tenant.dispatch(method, path, {**query, "sort": "id"}, body)
+    def ignore(method: str, path: str, query: dict[str, str], body: Any) -> Outcome | None:
+        if query.get("pageSize") == "1":
+            return tenant.dispatch(method, path, {**query, "page": "1", "pageSize": "10"}, body)
         return None
 
-    with pytest.raises(WeclappRangeError, match="descending"):
-        list(client_for(tenant, ascending).iter_id_ranges("article", **SMALL))
+    with pytest.raises(WeclappRangeError, match="page size"):
+        list(client_for(tenant, ignore).iter_id_ranges("article", **SMALL))
 
 
 def test_list_that_hides_counted_rows_ends_in_an_error() -> None:
@@ -392,12 +392,12 @@ def test_interrupted_runs_with_changes_in_between_stay_complete() -> None:
 def test_threads_go_on_behind_a_slow_first_range_but_only_a_limited_way() -> None:
     rows = sparse_rows(2000)
     tenant = FakeTenant({"article": rows})
-    start = int(rows[0]["id"])
+    second_page = rows[9]["id"]
     held: list[int] = []
     release, waiting = threading.Event(), threading.Event()
 
     def hold(method: str, path: str, query: dict[str, str], body: Any) -> None:
-        if path == "article" and query["sort"] == "id" and int(query["id-gt"]) < start:
+        if path == "article" and query["pageSize"] != "1" and query["id-gt"] == second_page:
             held.append(len(tenant.hits))
             waiting.set()
             release.wait(10)
@@ -412,34 +412,13 @@ def test_threads_go_on_behind_a_slow_first_range_but_only_a_limited_way() -> Non
         before = len(tenant.hits)
         time.sleep(0.1)
     # Two threads hold at most five ranges, the waiting first one included.
-    later = {h.query["id-gt"] for h in tenant.hits[held[0] :] if h.path == "article/count"}
-    assert 2 <= len(later) <= 6
+    later = {h.query["id-gt"] for h in tenant.hits[held[0] :] if h.query.get("pageSize") == "1"}
+    assert 2 <= len(later) <= 5
     release.set()
     reader.join(5)
     assert not first[0].complete
     load.close()
     assert not [t for t in threading.enumerate() if t.name.startswith("weclappy-range")]
-
-
-def test_buffered_bytes_are_limited() -> None:
-    rows = [{**row, "text": "x" * 1000} for row in sparse_rows(600)]
-    tenant = FakeTenant({"article": rows})
-    limit = 60_000
-    load = client_for(tenant).iter_id_ranges(
-        "article", parallel=2, max_buffered_bytes=limit, **SMALL | {"page_size": 5}
-    )
-    blocks = [next(load)]
-    loader = load.gi_frame.f_locals["self"]
-    most = 0
-    for block in load:
-        blocks.append(block)
-        time.sleep(0.002)
-        most = max(most, sum(loader._size(entry) for entry in loader.queue))
-    assert_finished(blocks)
-    assert ids(blocks) == [row["id"] for row in rows]
-    assert 0 < most <= limit
-    # One block never takes more than its share, here a sixth.
-    assert max(len(block.rows) for block in blocks) * 1000 <= limit / 6
 
 
 def test_finished_checkpoint_yields_nothing_and_a_foreign_one_is_refused() -> None:
@@ -463,7 +442,7 @@ def test_finished_checkpoint_yields_nothing_and_a_foreign_one_is_refused() -> No
 
 
 @pytest.mark.parametrize(
-    "text", ["", "[]", "{}", '{"after": -1, "complete": false, "query": "x"}', '{"after": 1}']
+    "text", ["", "[]", "{}", '{"after": 1, "complete": false, "query": "x"}', '{"version": 1}']
 )
 def test_damaged_checkpoint_is_refused(text: str) -> None:
     with pytest.raises(ValueError, match="checkpoint"):
@@ -497,7 +476,7 @@ def test_arguments_are_checked_before_the_first_request(params: Any, options: An
 
 
 # ------------------------------------------------------------------ budget and progress
-@pytest.mark.parametrize("most", [5, 6, 8, 12, 20, 35])
+@pytest.mark.parametrize("most", [4, 5, 6, 8, 12, 20, 35])
 def test_small_budgets_are_kept_exactly_and_still_finish(most: int) -> None:
     rows = sparse_rows(300)
     tenant = FakeTenant({"article": rows})

@@ -34,7 +34,8 @@ def main() -> None:
     saved = database.execute(
         "SELECT window_end, checkpoint FROM progress WHERE entity = 'article'"
     ).fetchone()
-    # A checkpoint belongs to one window, so the window is stored next to it.
+    # A checkpoint belongs to one window, so the window is stored next to it. A later
+    # window for changes should begin a few minutes before this end; rows are stored by id.
     end = saved[0] if saved else int(time.time() * 1000) - 60_000
     resume = RangeCheckpoint.from_json(saved[1]) if saved else None
 

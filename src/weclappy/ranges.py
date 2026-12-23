@@ -5,16 +5,30 @@
 ascending id order. A range is a filter, not a position: records that appear
 or vanish cannot shift others out of a page.
 
-**The proof.** Each range is counted, read and counted again. It is delivered
-only when both counts equal the number of rows read. With a fixed time window
-the matching set can only shrink (a changed record gets a newer timestamp and
-leaves the window), so two equal counts mean the set did not change while it
-was read. Anything else is split and read again, and after ``range_attempts``
-rounds the iterator raises instead of delivering the range.
+**The bounds.** One small request asks for the id of the n-th record above the
+last bound. It gives the next range a real id as its upper bound and says at
+the same time that ``n`` records lie in it. Nothing is estimated from the
+distribution of ids, so a repeated run plans the same ranges.
+
+**The proof.** A range is delivered only when
+
+1. its pages were read by id until nothing can follow: up to its upper bound,
+   or, when that row is gone or the range is open, until a page came back empty,
+2. the count before and the count after both equal the number of rows read.
+
+The first rule alone keeps every record that matches all the time, whatever
+else changes. The second one finds answers that contradict each other. A count
+of zero is a count like any other and never replaces reading. A range that
+fails is split and read again, and after ``range_attempts`` rounds the iterator
+raises instead of delivering it.
 
 **The end.** The last range has no upper bound. Only its block carries
 ``complete=True``; every other end of the iteration is an exception, raised
 after all confirmed ranges before it have been delivered.
+
+**The limits.** Requests and memory are reserved for the first undelivered
+range before any later one may use them. Later ranges give way; the first one
+always gets on.
 """
 
 from __future__ import annotations
@@ -27,10 +41,9 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Mapping
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
-from itertools import pairwise
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, Self
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import requests
 from urllib3.exceptions import DecodeError, HTTPError, ReadTimeoutError
@@ -61,7 +74,7 @@ __all__ = [
     "RequestBudget",
 ]
 
-DEFAULT_BLOCK_ROWS = 5000
+DEFAULT_BLOCK_ROWS = 10_000
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_BUFFERED_BYTES = 64 * 1024 * 1024
 
@@ -71,7 +84,7 @@ type TimeWindow = tuple[int | None, int | None]
 _POLL_SECONDS = 0.1
 _CHUNK_BYTES = 64 * 1024
 _MAX_ERROR_BYTES = 64 * 1024
-_MAX_PIECES = 16
+_CHECKPOINT_VERSION = 1
 _KEPT_HEADERS = (
     "Retry-After",
     "X-Weclapp-Wait-Ms",
@@ -167,37 +180,68 @@ class RequestBudget:
 class RangeCheckpoint:
     """Where to continue: every matching id up to ``after`` has been delivered.
 
+    Checkpoints come from :attr:`RangeBlock.checkpoint` or :meth:`from_json`. The
+    checksum finds damaged and mixed-up fields. It uses no secret, so it is no
+    protection against deliberate forgery.
+
     Attributes:
         after: Highest confirmed id bound.
         complete: The load has reached its end; resuming yields nothing.
         query: Fingerprint of API root, entity, filter, projection and window.
             Resuming a different query raises ``ValueError``.
+        checksum: SHA-256 over the format version and all fields above.
     """
 
     after: int
     complete: bool
     query: str
+    checksum: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.after) is not int
+            or self.after < 0
+            or type(self.complete) is not bool
+            or not isinstance(self.query, str)
+            or self.checksum != self._sum(self.after, self.complete, self.query)
+        ):
+            raise ValueError("damaged weclappy range checkpoint")
+
+    @staticmethod
+    def _sum(after: int, complete: bool, query: str) -> str:
+        fields = json.dumps([_CHECKPOINT_VERSION, after, complete, query])
+        return hashlib.sha256(fields.encode()).hexdigest()
+
+    @classmethod
+    def _create(cls, after: int, complete: bool, query: str) -> Self:
+        return cls(after, complete, query, cls._sum(after, complete, query))
 
     def to_json(self) -> str:
         """Serialise for storage next to the rows. Contains no filter values."""
-        return json.dumps({"after": self.after, "complete": self.complete, "query": self.query})
+        return json.dumps(
+            {
+                "version": _CHECKPOINT_VERSION,
+                "after": self.after,
+                "complete": self.complete,
+                "query": self.query,
+                "checksum": self.checksum,
+            }
+        )
 
     @classmethod
     def from_json(cls, text: str) -> Self:
-        """Restore a checkpoint written by :meth:`to_json`."""
+        """Restore a checkpoint written by :meth:`to_json`; anything else is a ``ValueError``."""
         try:
             data = json.loads(text)
-        except ValueError:
+        except (TypeError, ValueError):
             data = None
-        if (
-            not isinstance(data, dict)
-            or type(data.get("after")) is not int
-            or data["after"] < 0
-            or type(data.get("complete")) is not bool
-            or not isinstance(data.get("query"), str)
-        ):
+        if not isinstance(data, dict) or "version" not in data:
             raise ValueError("not a weclappy range checkpoint")
-        return cls(data["after"], data["complete"], data["query"])
+        if type(data["version"]) is not int or data["version"] != _CHECKPOINT_VERSION:
+            raise ValueError("unknown version of a weclappy range checkpoint")
+        if set(data) != {"version", "after", "complete", "query", "checksum"}:
+            raise ValueError("damaged weclappy range checkpoint")
+        return cls(data["after"], data["complete"], data["query"], data["checksum"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +268,30 @@ class _Halted(Exception):  # noqa: N818 - a signal, never raised to the caller
     """Internal: this request must not start, or not go on, because the load has ended."""
 
 
+class _GiveWay(Exception):  # noqa: N818 - a signal, never raised to the caller
+    """Internal: going on would use requests reserved for an earlier range."""
+
+
+class _NoRoom(WeclappResponseTooLargeError):  # noqa: N818 - a signal, never raised to the caller
+    """Internal: the page does not fit into the memory left for its range."""
+
+
+class Lane:
+    """What one range may use. :class:`ReadGuard` asks it before every request and chunk."""
+
+    weighs = False
+    """Whether the body of the current request stays in memory (pages do, counts do not)."""
+
+    def spend(self, budget: RequestBudget) -> None:
+        raise NotImplementedError
+
+    def restart(self) -> None:
+        raise NotImplementedError
+
+    def grow(self, size: int) -> None:
+        raise NotImplementedError
+
+
 class ReadGuard:
     """Per-load request rules applied by ``Weclapp._send`` to every physical attempt."""
 
@@ -239,6 +307,7 @@ class ReadGuard:
         self.reason: WeclappRateLimitError | None = None
         self._halted = threading.Event()
         self._closed = False
+        self.lanes = threading.local()
 
     def halt(self, reason: WeclappRateLimitError) -> None:
         """Let running requests finish, but start no further one."""
@@ -292,31 +361,74 @@ class ReadGuard:
     ) -> requests.Response:
         """Charge the budget, send one attempt and read its body within the limits."""
         self.check()
+        lane: Lane | None = getattr(self.lanes, "lane", None)
         if self.budget is not None:
-            self.budget.take()
+            if lane is None:
+                self.budget.take()
+            else:
+                lane.spend(self.budget)
         options = {**kwargs, "timeout": self.cap(kwargs["timeout"]), "stream": True}
-        response = session.request(method, url, **options)
-        try:
-            body = self._body(response)
-        finally:
-            response.close()
-        # The attributes requests itself sets after reading a body.
-        response._content = body
-        response._content_consumed = True  # type: ignore[attr-defined]
-        return response
+        weighing = lane if lane is not None and lane.weighs else None
 
-    def _body(self, response: requests.Response) -> bytes:
+        def attempt() -> requests.Response:
+            response = session.request(method, url, **options)
+            try:
+                body = self._body(response, weighing)
+            finally:
+                response.close()
+            # The attributes requests itself sets after reading a body.
+            response._content = body
+            response._content_consumed = True  # type: ignore[attr-defined]
+            return response
+
+        return self._in_time(attempt)
+
+    def _in_time(self, attempt: Callable[[], requests.Response]) -> requests.Response:
+        """The result of ``attempt``, given up when the time budget ends.
+
+        A read timeout only limits the gap between two bytes, and it starts again with
+        every byte. Headers that trickle in, or a body that stalls after late headers,
+        would outlast any budget, so with a time limit a helper thread does the work.
+        A thread left behind closes its connection as soon as the server lets go.
+        """
+        left = None if self.budget is None else self.budget.seconds_left
+        if left is None:
+            return attempt()
+        found: list[requests.Response | BaseException] = []
+
+        def work() -> None:
+            try:
+                found.append(attempt())
+            except BaseException as exc:
+                found.append(exc)
+
+        helper = threading.Thread(target=work, name="weclappy-attempt", daemon=True)
+        helper.start()
+        helper.join(left)
+        if not found:
+            raise requests.exceptions.ReadTimeout("time budget used up")
+        result = found.pop()
+        if isinstance(result, BaseException):
+            try:
+                raise result
+            finally:
+                del result  # no cycle through the traceback
+        return result
+
+    def _body(self, response: requests.Response, lane: Lane | None) -> bytes:
         success = 200 <= response.status_code < 300
         limit = self.max_response_bytes if success else _MAX_ERROR_BYTES
         declared = response.headers.get("Content-Length", "")
         if success and declared.isascii() and declared.isdecimal() and int(declared) > limit:
             raise WeclappResponseTooLargeError(limit)
         data = bytearray()
+        if lane is not None:
+            lane.restart()
         for chunk in _chunks(response):
             if self._closed:
                 raise _Halted
-            if self.budget is not None and self.budget.seconds_left == 0.0:
-                raise requests.exceptions.ReadTimeout("time budget used up")
+            if lane is not None:
+                lane.grow(len(chunk))
             data += chunk
             if len(data) > limit:
                 if success:
@@ -336,7 +448,7 @@ def _chunks(response: requests.Response) -> Iterable[bytes]:
         yield from response.iter_content(_CHUNK_BYTES)
         return
     while True:
-        # read1 returns what is there, so a trickling body cannot outlast the checks above.
+        # read1 returns what is there, so a trickling body cannot outlast the end of the load.
         try:
             chunk = read1(_CHUNK_BYTES, decode_content=True)
         except DecodeError as exc:
@@ -471,24 +583,53 @@ class RangeQuery:
         )
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _Range:
     """Ids above ``low`` up to and including ``high``; ``None`` is the open end."""
 
     low: int
     high: int | None
-    attempt: int = 1
+    guess: int = 0
+    """Expected rows. Only a planning hint."""
     known: int | None = None
-    exact: bool = False
+    """Rows according to a count taken before reading."""
+    attempt: int = 1
+    most: int | None = None
+    """Rows that fit into memory, learned from an earlier attempt."""
+    first: bool = False
+    """The first undelivered range: it may use what is reserved for it."""
+    patient: bool = False
+    """Had to give way; starts again only as the first range."""
+    promised: int = 0
+    """Requests reserved for the rest of this range."""
+    again: bool = False
+    """Has to be read again before any other range may take requests."""
+    kept: int = 0
+    """Bytes of the pages held."""
+    loading: int = 0
+    """Bytes of the page being received."""
     future: Future[_Outcome] | None = None
+
+    @property
+    def rows(self) -> int:
+        return self.guess if self.known is None else self.known
+
+    @property
+    def running(self) -> bool:
+        return self.future is not None and not self.future.done()
+
+    @property
+    def checks(self) -> int:
+        """Requests besides pages and first count: the last count and, at the open end,
+        the empty page."""
+        return 2 if self.high is None else 1
 
 
 @dataclass(frozen=True, slots=True)
 class _Read:
-    """Rows that both counts agree on."""
+    """Rows that both counts agree on, read to the end of their range."""
 
     rows: list[JsonDict]
-    size: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,50 +637,83 @@ class _Differs:
     """The counts and the rows disagree; ``cut`` is where to split for the next attempt."""
 
     cut: int | None
-
-
-@dataclass(frozen=True, slots=True)
-class _TooMany:
-    """More rows than one block may hold, up to the id ``top``."""
-
-    count: int
-    top: int
-
-
-@dataclass(frozen=True, slots=True)
-class _TooHeavy:
-    """The rows up to ``cut`` already fill the memory share of one block."""
-
-    cut: int
     rows: int
 
 
-type _Outcome = _Read | _Differs | _TooMany | _TooHeavy
+@dataclass(frozen=True, slots=True)
+class _Resize:
+    """``count`` rows are too many for the memory (``most``) or the requests left."""
+
+    count: int
+    most: int | None = None
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
+class _Later:
+    """The range had to give way to earlier ones."""
+
+
+type _Outcome = _Read | _Differs | _Resize | _Later
+
+
+class _Lane(Lane):
+    """Books the requests and bytes of one range in its loader."""
+
+    def __init__(self, loader: RangeLoader, item: _Range) -> None:
+        self.loader = loader
+        self.item = item
+
+    def spend(self, budget: RequestBudget) -> None:
+        item = self.item
+        with self.loader.lock:
+            if item.promised > 0:
+                item.promised -= 1
+            elif not item.first and (self.loader.free() or 0) < 1 and budget.max_requests:
+                raise _GiveWay
+            budget.take()
+
+    def restart(self) -> None:
+        with self.loader.lock:
+            self.item.loading = 0
+
+    def grow(self, size: int) -> None:
+        loader, item = self.loader, self.item
+        with loader.lock:
+            held = item.kept + item.loading if item.first else loader.held_later()
+            limit = loader.first_bytes if item.first else loader.later_bytes
+            if held + size > limit:
+                raise _NoRoom(limit)
+            item.loading += size
+
+    def keep(self) -> None:
+        item = self.item
+        with self.loader.lock:
+            item.kept, item.loading = item.kept + item.loading, 0
+
+
 class RangeLoader:
     """Plans ranges on the caller's thread; workers count and read them."""
 
-    client: Weclapp
-    query: RangeQuery
-    guard: ReadGuard
-    after: int
-    queue: deque[_Range] = field(default_factory=deque)
-    edge: int | None = None
-    """Lower bound of the next unplanned range; ``None`` once the open end is planned."""
-    top: int = 0
-    """Highest id seen when the span was probed. Only a planning hint."""
-    unplanned: int = 0
-    """Estimated rows above ``edge``."""
-    seen: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=5))
-    failed: bool = False
-
-    def __post_init__(self) -> None:
-        self.page_size = min(self.query.page_size, self.query.block_rows)
-        self.target = max(1, self.query.block_rows * 17 // 20)
-        # Half of the memory for ranges being read, half for finished ones that wait.
-        self.share = max(1, self.query.max_buffered_bytes // (2 * self.query.parallel + 2))
+    def __init__(self, client: Weclapp, query: RangeQuery, guard: ReadGuard, after: int) -> None:
+        self.client = client
+        self.query = query
+        self.guard = guard
+        self.after = after
+        self.queue: deque[_Range] = deque()
+        """Undelivered ranges without gaps between them; the last one is the open end."""
+        self.lock = threading.RLock()
+        self.wake = threading.Event()
+        self.failed = False
+        self.page_size = min(query.page_size, query.block_rows)
+        self.per_page = self.page_size
+        """Rows a full page really has; a server may send fewer than requested."""
+        self.row_bytes = 0.0
+        self.learned = False
+        """Whether a first page has shown ``per_page`` and ``row_bytes``."""
+        # The first range can always use its half, so it never waits for a later one.
+        self.later_bytes = query.max_buffered_bytes // 2
+        self.first_bytes = query.max_buffered_bytes - self.later_bytes
+        self.share = max(1, self.later_bytes // query.parallel) * 0.85
 
     def run(self, *, finished: bool = False) -> Generator[RangeBlock]:
         if finished:
@@ -551,214 +725,276 @@ class RangeLoader:
             # Wait for running requests: a follow-up load must not come on top of them.
             self.guard.close()
             pool.shutdown(wait=True, cancel_futures=True)
+            # Stored errors hold frames, those hold the range, and the range holds the error.
+            # Break the circle, or connections stay open until the next garbage collection.
+            for item in self.queue:
+                item.future = None
+            self.queue.clear()
 
     # ------------------------------------------------------------ caller's thread
     def _blocks(self, pool: ThreadPoolExecutor) -> Generator[RangeBlock]:
-        total = self._count(self.after, None)
-        if total <= self.query.block_rows:
-            self.queue.append(_Range(self.after, None, known=total))
-        elif self._tight():
-            self.queue.append(_Range(self.after, None))
-        elif (top := self._top(self.after)) is None:
-            self.queue.append(_Range(self.after, None, attempt=2))
-        else:
-            self._replan(self.after, total, top)
+        self.queue.append(_Range(self.after, None, known=self._count(self.after, None)))
         while True:
+            self.wake.clear()
+            self._settle()
             self._fill(pool)
             item = self.queue[0]
-            if item.future is None:
-                raise WeclappBudgetExceededError("requests")
-            while not item.future.done():
-                # Keep all threads busy while the first range is still being read.
-                running = [r.future for r in self.queue if r.future and not r.future.done()]
-                wait(running, return_when=FIRST_COMPLETED)
-                self._fill(pool)
-            error = item.future.exception()
-            if error is not None:
-                raise (
-                    self.guard.reason
-                    if (isinstance(error, _Halted) and self.guard.reason)
-                    else error
-                )
-            outcome = item.future.result()
-            self.queue.popleft()
-            if isinstance(outcome, _Read):
-                yield self._confirmed(item, outcome.rows)
-                if item.high is None:
-                    return
-            else:
-                self._again(item, outcome)
+            future = item.future
+            if future is None or not future.done():
+                self.wake.wait()
+                continue
+            if (error := future.exception()) is not None:
+                try:
+                    raise (self.guard.reason if isinstance(error, _Halted) else None) or error
+                finally:
+                    del error, future, item
+            outcome = future.result()
+            if not isinstance(outcome, _Read):
+                continue  # Finished just now; _settle puts it back.
+            with self.lock:
+                self.queue.popleft()
+            block, last = self._confirmed(item, outcome.rows), item.high is None
+            del item, future, outcome
+            yield block
+            del block
+            if last:
+                return
 
     def _confirmed(self, item: _Range, rows: list[JsonDict]) -> RangeBlock:
-        if item.high is None:
+        through = item.high
+        if through is None:
             through = _row_id(rows[-1]) if rows else item.low
-        else:
-            through = item.high
-            self.seen.append((len(rows), through - item.low))
-        return RangeBlock(rows, RangeCheckpoint(through, item.high is None, self.query.fingerprint))
+        mark = RangeCheckpoint._create(through, item.high is None, self.query.fingerprint)
+        return RangeBlock(rows, mark)
 
-    def _again(self, item: _Range, outcome: _Differs | _TooMany | _TooHeavy) -> None:
-        """Put smaller ranges in the place of one that could not be confirmed as it was."""
-        low, high = item.low, item.high
-        match outcome:
-            case _TooMany(count, top) if high is None:
-                self._replan(low, count, top)
-                return
-            case _TooMany(count, top):
-                pieces = min(_MAX_PIECES, max(2, math.ceil(count / self.target)), top - low)
-                if pieces < 2:
-                    self._unconfirmed()
-                self.seen.append((count, top - low))
-                bounds = [low + (top - low) * step // pieces for step in range(pieces + 1)]
-                parts = [_Range(start, stop, item.attempt) for start, stop in pairwise(bounds)]
-            case _TooHeavy(cut, rows):
-                self.target = max(1, min(self.target, rows * 17 // 20))
-                parts = [_Range(low, cut, item.attempt), _Range(cut, high, item.attempt)]
-            case _Differs(cut):
-                if item.attempt >= self.query.attempts:
-                    self._unconfirmed()
-                attempt = item.attempt + 1
-                parts = (
-                    [_Range(low, high, attempt)]
-                    if cut is None or cut == high
-                    else [_Range(low, cut, attempt), _Range(cut, high, attempt)]
-                )
-        self.queue.extendleft(reversed(parts))
+    def _settle(self) -> None:
+        """Put back every range that has to be read again, in smaller parts where useful."""
+        for item in list(self.queue):
+            future = item.future
+            if future is None or not future.done() or future.exception():
+                continue
+            match future.result():
+                case _Read():
+                    continue
+                case _Differs(cut, rows):
+                    if item.attempt >= self.query.attempts:
+                        if item is self.queue[0]:
+                            raise self._unconfirmed()
+                        continue  # Earlier ranges are delivered before this error.
+                    attempt = item.attempt + 1
+                    if cut is None or cut == item.high:
+                        parts = [_Range(item.low, item.high, rows, attempt=attempt)]
+                    else:
+                        half = rows if item.high is None else (rows + 1) // 2
+                        parts = [
+                            _Range(item.low, cut, half, attempt=attempt),
+                            _Range(cut, item.high, rows - half, attempt=attempt),
+                        ]
+                case _Resize(count, most):
+                    parts = [
+                        _Range(item.low, item.high, known=count, attempt=item.attempt, most=most)
+                    ]
+                case _Later():
+                    parts = [
+                        _Range(item.low, item.high, item.rows, attempt=item.attempt, patient=True)
+                    ]
+            self._replace(item, parts)
 
-    def _unconfirmed(self) -> NoReturn:
-        raise WeclappRangeError(
+    def _replace(self, item: _Range, parts: list[_Range]) -> None:
+        with self.lock:
+            place = self.queue.index(item)
+            del self.queue[place]
+            for part in reversed(parts):
+                self.queue.insert(place, part)
+
+    def _unconfirmed(self) -> WeclappRangeError:
+        return WeclappRangeError(
             f"an id range of {self.query.path} could not be confirmed: its count and its rows "
             f"still differ after {self.query.attempts} attempts; resume from the last checkpoint"
         )
 
-    def _replan(self, low: int, count: int, top: int) -> None:
-        """Plan the open rest anew. Its first range is always closed, so every round moves on."""
-        self.seen.clear()
-        self.seen.append((count, top - low))
-        high = low + max(1, min(top - low, self.target * (top - low) // count))
-        self.queue.append(_Range(low, high))
-        self.edge, self.top, self.unplanned = high, top, count - self.target
-
-    def _plan(self, low: int) -> _Range:
-        """The next range, sized by the rows per id seen last, open once the rest fits."""
-        if self.unplanned <= 0:
-            self.edge = None
-            return _Range(low, None)
-        rows = sum(count for count, _ in self.seen)
-        span = sum(width for _, width in self.seen)
-        widest = max(width for _, width in self.seen)
-        width = max(1, min(self.target * span // rows if rows else 4 * widest, 4 * widest))
-        self.unplanned -= self.target
-        self.edge = low + width if low + width < self.top else None
-        return _Range(low, self.edge)
-
     def _fill(self, pool: ThreadPoolExecutor) -> None:
-        """Start every range that request budget, memory and thread count allow."""
+        """Start every range that requests, memory and thread count allow."""
         while True:
-            item = next((entry for entry in self.queue if entry.future is None), None)
-            if item is None:
-                if self.edge is None or len(self.queue) > 2 * self.query.parallel:
-                    return
-                if self.queue and self.failed:
-                    return
-                item = self._plan(self.edge)
-                self.queue.append(item)
-            if item is self.queue[0] and self._tight() and not item.exact:
-                item = self._exact(item)
-            most = self._allowance(item)
-            if most < 1:
+            with self.lock:
+                self.queue[0].first = True
+            place, item = next(
+                ((n, entry) for n, entry in enumerate(self.queue) if entry.future is None),
+                (0, None),
+            )
+            if item is None or sum(r.running for r in self.queue) >= self.query.parallel:
                 return
-            item.future = pool.submit(self._work, item, most)
+            if not item.first and (
+                self.failed
+                or not self.learned
+                or item.patient
+                or place > 2 * self.query.parallel
+                or not self._fits(item)
+            ):
+                return
+            cut = self._admit(item)
+            if cut is None:
+                return
+            if cut == 0:
+                item.future = future = pool.submit(self._work, item)
+                future.add_done_callback(lambda _: self.wake.set())
+                continue
+            try:
+                self._split(item, cut)
+            except Exception as exc:
+                if item.first:
+                    raise
+                # Earlier ranges are delivered before this error.
+                self.failed = True
+                item.future = future = Future()
+                future.set_exception(exc)
 
-    def _tight(self) -> bool:
-        """Whether the budget is too low to afford ranges of a wrongly estimated size."""
+    def _most(self, item: _Range) -> int:
+        """Rows ``item`` may have: one block, its share of the memory, whole pages."""
+        most = self.query.block_rows if item.most is None else item.most
+        if self.row_bytes:
+            most = min(most, max(1, int(self.share / self.row_bytes)))
+        most = min(most, self.query.block_rows)
+        return most - most % self.per_page if most > self.per_page else most
+
+    def _fits(self, item: _Range) -> bool:
+        """Whether a later range will find room for its rows."""
+        with self.lock:
+            later = sum(
+                max(r.kept + r.loading, r.rows * self.row_bytes if r.running else 0)
+                for r in self.queue
+                if not r.first
+            )
+        return later + min(item.rows, self._most(item)) * self.row_bytes <= self.later_bytes
+
+    def free(self) -> int | None:
+        """Requests not reserved for a running range, or ``None`` without a limit."""
         left = None if self.guard.budget is None else self.guard.budget.remaining
-        return left is not None and left < 3 * self._cost()
-
-    def _cost(self) -> int:
-        return 2 + math.ceil(self.query.block_rows / self.page_size)
-
-    def _exact(self, item: _Range) -> _Range:
-        """Cut the first range to exactly one page, found by reading ids only.
-
-        Estimates repeat themselves in the next run. This does not, so every run
-        with at least five requests confirms something.
-        """
-        item.exact = True
-        if item.known is not None and item.known <= self.page_size:
-            return item
-        size = self.page_size
-        params = {**self._bounds(item.low, item.high), "properties": "id", "sort": "id"}
-        rows, _ = self._get(self.query.path, {**params, "page": 1, "pageSize": size})
-        self._check_rows(rows, item.low, item.high)
-        if len(rows) < size or _row_id(rows[-1]) == item.high:
-            return item
-        cut = _row_id(rows[-1])
-        first = _Range(item.low, cut, item.attempt, exact=True)
-        self.queue.popleft()
-        self.queue.extendleft((_Range(cut, item.high, item.attempt), first))
-        return first
-
-    def _allowance(self, item: _Range) -> int:
-        """Rows this range may read now; 0 if it has to wait."""
-        block, size = self.query.block_rows, self.page_size
-        budget = self.guard.budget
-        left = None if budget is None else budget.remaining
-        if item is self.queue[0]:
-            # The first range decides about progress and may use whatever is left.
-            if left is None or item.known == 0:
-                return block
-            return min(block, max(0, left - (2 if item.known is None else 1)) * size)
-        running = [r for r in self.queue if r.future is not None and not r.future.done()]
-        if self.failed or len(running) >= self.query.parallel:
+        if left is None:
+            return None
+        if any(r.again for r in self.queue):
             return 0
-        if left is not None and left < self._cost() * (len(running) + 1):
-            return 0
-        held = sum(self._size(entry) for entry in self.queue)
-        if held + (len(running) + 1) * self.share > self.query.max_buffered_bytes - self.share:
-            return 0
-        return block
+        return left - sum(r.promised for r in self.queue)
 
-    @staticmethod
-    def _size(item: _Range) -> int:
-        future = item.future
-        if future is None or not future.done() or future.exception() is not None:
-            return 0
-        outcome = future.result()
-        return outcome.size if isinstance(outcome, _Read) else 0
+    def held_later(self) -> int:
+        return sum(r.kept + r.loading for r in self.queue if not r.first)
+
+    def _admit(self, item: _Range) -> int | None:
+        """0 to start ``item``, the rows to cut off first, or ``None`` to wait."""
+        with self.lock:
+            free, most, page = self.free(), self._most(item), self.per_page
+            need = (item.known is None) + math.ceil(item.rows / page) + item.checks
+            if item.rows <= most and (free is None or need <= free):
+                item.promised = need
+                return 0
+            if free is None:
+                return most
+            if not item.first:
+                return most if item.rows > most and free >= 2 + math.ceil(most / page) else None
+            # Spend what is left on a smaller range: one request to cut, one to count.
+            if (rows := min(most, (free - 2) * page)) > 0:
+                return rows
+            if any(r.running for r in self.queue):
+                return None
+        raise WeclappBudgetExceededError("requests")
+
+    def _split(self, item: _Range, rows: int) -> None:
+        """Cut ``rows`` rows off the lower end of ``item``."""
+        cut = self._nth(item.low, item.high, rows)
+        if cut is None:
+            # Fewer rows than expected. Read them all, but do not ask forever.
+            if item.attempt >= self.query.attempts:
+                raise self._unconfirmed()
+            guess = min(rows, max(0, item.rows - 1))
+            parts = [_Range(item.low, item.high, guess, attempt=item.attempt + 1, most=item.most)]
+        elif cut == item.high:
+            parts = [_Range(item.low, cut, known=rows, attempt=item.attempt, most=item.most)]
+        else:
+            attempt = 1 if item.high is None else item.attempt
+            parts = [
+                _Range(item.low, cut, known=rows, attempt=item.attempt, most=item.most),
+                _Range(cut, item.high, max(0, item.rows - rows), attempt=attempt),
+            ]
+        self._replace(item, parts)
 
     # ------------------------------------------------------------ worker threads
-    def _work(self, item: _Range, most: int) -> _Outcome:
+    def _work(self, item: _Range) -> _Outcome:
+        lane = self.guard.lanes.lane = _Lane(self, item)
+        outcome: _Outcome | None = None
         try:
-            return self._load(item, most)
+            outcome = self._load(item, lane)
+        except _GiveWay:
+            outcome = _Later()
+        except _NoRoom:
+            # The first range handles this itself, see _page.
+            outcome = _Later()
         except BaseException:
             self.failed = True
             raise
+        finally:
+            del self.guard.lanes.lane
+            with self.lock:
+                item.promised = item.loading = 0
+                if not isinstance(outcome, _Read):
+                    item.kept = 0
+                    item.again = item.first
+        return outcome
 
-    def _load(self, item: _Range, most: int) -> _Outcome:
-        low, high = item.low, item.high
-        before = item.known if item.known is not None else self._count(low, high)
-        if before > most:
-            top = self._top(low) if high is None else high
-            return _Differs(None) if top is None else _TooMany(before, top)
+    def _load(self, item: _Range, lane: _Lane) -> _Outcome:
+        before = item.known
+        if before is None:
+            before = self._count(item.low, item.high)
+            if before > self._most(item) or not self._reserve(item, before):
+                return _Resize(before, item.most)
         rows: list[JsonDict] = []
-        size, cursor = 0, low
-        # A server may cap pages below the requested size, so only the count ends a range.
-        while len(rows) < before:
-            page, weight = self._page(cursor, high)
+        cursor = item.low
+        # Neither a count nor a short page ends a range: only its last id or an empty page.
+        while cursor != item.high:
+            page = self._page(cursor, item, lane, len(rows))
+            if page is None:
+                return _Resize(before, len(rows))
             if not page:
                 break
-            if rows and size + weight > self.share:
-                return _TooHeavy(cursor, len(rows))
             rows += page
-            size += weight
             cursor = _row_id(page[-1])
-        if len(rows) == before and (before == 0 or self._count(low, high) == before):
-            return _Read(rows, size)
+            if len(rows) > before:
+                break
+            if not self._learn(item, len(page), len(rows), before, ended=cursor == item.high):
+                return _Resize(before, item.most)
+            if len(rows) < before:
+                limit = self.first_bytes if item.first else self.later_bytes
+                if item.kept * before > limit * len(rows):
+                    return _Resize(before, max(1, int(self.share * len(rows) / item.kept)))
+        if len(rows) == before == self._count(item.low, item.high):
+            return _Read(rows)
         if not rows:
-            return _Differs(None)
+            return _Differs(None, before)
         # Split off the settled part of an open end, or halve a closed range.
-        return _Differs(cursor if high is None else _row_id(rows[(len(rows) - 1) // 2]))
+        cut = cursor if item.high is None else _row_id(rows[(len(rows) - 1) // 2])
+        return _Differs(cut, len(rows))
+
+    def _reserve(self, item: _Range, rows: int) -> bool:
+        """Reserve the requests for ``rows`` more rows; whether there are enough of them."""
+        with self.lock:
+            need = math.ceil(rows / self.per_page) + item.checks
+            free = self.free()
+            enough = free is None or need <= free + item.promised
+            if enough or item.first:
+                item.promised = need
+            return enough
+
+    def _learn(self, item: _Range, page: int, rows: int, before: int, *, ended: bool) -> bool:
+        """Note what a page shows about the server; whether the range can go on."""
+        with self.lock:
+            if page < self.page_size and rows < before and not ended:
+                self.per_page = page
+            else:
+                self.per_page = min(self.page_size, max(self.per_page, page))
+            self.row_bytes = item.kept / rows
+            enough = self._reserve(item, before - rows)
+            self.learned = True
+        self.wake.set()
+        return enough
 
     def _bounds(self, low: int, high: int | None) -> dict[str, Any]:
         bounds = {**self.query.filters, "id-gt": str(low)}
@@ -766,8 +1002,8 @@ class RangeLoader:
             bounds["id-le"] = str(high)
         return bounds
 
-    def _get(self, path: str, params: Mapping[str, Any]) -> tuple[Any, int]:
-        """The ``result`` of one read and the size of its body."""
+    def _get(self, path: str, params: Mapping[str, Any]) -> Any:
+        """The ``result`` of one read."""
         client = self.client
         body: bytes = client._send(
             "GET",
@@ -782,34 +1018,60 @@ class RangeLoader:
             payload = None
         if not isinstance(payload, dict) or "result" not in payload:
             raise WeclappRangeError(f"weclapp sent no usable JSON result for {path}")
-        return payload["result"], len(body)
+        return payload["result"]
 
     def _count(self, low: int, high: int | None) -> int:
         path = f"{self.query.path}/count"
-        total, _ = self._get(path, self._bounds(low, high))
+        total = self._get(path, self._bounds(low, high))
         if type(total) is not int or total < 0:
             raise WeclappRangeError(f"weclapp sent an invalid count for {path}")
         return total
 
-    def _page(self, low: int, high: int | None) -> tuple[list[JsonDict], int]:
+    def _nth(self, low: int, high: int | None, number: int) -> int | None:
+        """Id of the ``number``-th row above ``low``: that many rows lie up to this id."""
+        params = {**self._bounds(low, high), "properties": "id", "sort": "id"}
+        rows = self._get(self.query.path, {**params, "page": number, "pageSize": 1})
+        if not isinstance(rows, list) or len(rows) > 1:
+            raise WeclappRangeError(f"weclapp ignored the page size for {self.query.path}")
+        if not rows:
+            return None
+        key = _row_id(rows[0])
+        if key <= low or (high is not None and key > high):
+            raise WeclappRangeError(f"weclapp sent rows of {self.query.path} outside the range")
+        return key
+
+    def _page(self, low: int, item: _Range, lane: _Lane, held: int) -> list[JsonDict] | None:
+        """The next rows above ``low``, or ``None`` if they do not fit beside the ``held`` ones."""
         while True:
             size = self.page_size
             params = {
-                **self._bounds(low, high),
+                **self._bounds(low, item.high),
                 **self.query.listing,
                 "sort": "id",
                 "page": 1,
                 "pageSize": size,
             }
+            first = item.first
+            lane.weighs = True
             try:
-                rows, weight = self._get(self.query.path, params)
-            except WeclappResponseTooLargeError:
+                rows = self._get(self.query.path, params)
+            except WeclappResponseTooLargeError as exc:
+                if isinstance(exc, _NoRoom):
+                    if not first:
+                        raise
+                    if held:
+                        return None
                 if size == 1:
-                    raise
-                self.page_size = max(1, min(self.page_size, size // 2))
+                    raise WeclappResponseTooLargeError(exc.limit) from None
+                with self.lock:
+                    self.page_size = max(1, min(self.page_size, size // 2))
+                    self.per_page = min(self.per_page, self.page_size)
                 continue
-            self._check_rows(rows, low, high)
-            return rows, weight
+            finally:
+                lane.weighs = False
+            self._check_rows(rows, low, item.high)
+            lane.keep()
+            return cast("list[JsonDict]", rows)
 
     def _check_rows(self, rows: Any, low: int, high: int | None) -> None:
         begin, end = self.query.window
@@ -817,13 +1079,15 @@ class RangeLoader:
         valid = isinstance(rows, list)
         for row in rows if valid else ():
             key = _row_id(row)
-            stamp = row.get(self.query.window_field)
-            valid = (
-                previous < key
-                and (high is None or key <= high)
-                and (begin is None or not isinstance(stamp, int) or begin <= stamp)
-                and (end is None or not isinstance(stamp, int) or stamp <= end)
-            )
+            valid = previous < key and (high is None or key <= high)
+            if valid and (begin, end) != (None, None):
+                stamp = row.get(self.query.window_field)
+                if type(stamp) is not int:
+                    raise WeclappRangeError(
+                        f"weclapp sent a row of {self.query.path} without a timestamp in "
+                        "window_field, so its place in the window cannot be checked"
+                    )
+                valid = (begin is None or begin <= stamp) and (end is None or stamp <= end)
             if not valid:
                 break
             previous = key
@@ -832,15 +1096,6 @@ class RangeLoader:
                 f"weclapp sent rows of {self.query.path} outside the requested range, "
                 "window or order"
             )
-
-    def _top(self, low: int) -> int | None:
-        """Highest id above ``low``. It only sizes ranges; completeness never depends on it."""
-        params = {**self._bounds(low, None), "properties": "id", "sort": "-id"}
-        rows, _ = self._get(self.query.path, {**params, "page": 1, "pageSize": 2})
-        keys = [_row_id(row) for row in rows] if isinstance(rows, list) else []
-        if keys != sorted(set(keys), reverse=True):
-            raise WeclappRangeError(f"weclapp did not sort {self.query.path} by descending id")
-        return keys[0] if keys and keys[0] > low else None
 
 
 def _row_id(row: Any) -> int:

@@ -1333,8 +1333,9 @@ class Weclapp:
     ) -> Generator[RangeBlock]:
         """Read id ranges side by side and yield them in id order, each proven by counts.
 
-        Every yielded block has been counted, read and counted again with the
-        same result. The load is finished only when a block with
+        Every yielded block has been counted, read until nothing can follow and
+        counted again, with the same number each time. No record that matches
+        during the whole load is missing. The load is finished only when a block with
         ``complete=True`` arrives; every other end raises. See
         :mod:`weclappy.ranges` for the guarantees.
 
@@ -1343,18 +1344,23 @@ class Weclapp:
             params: Filters. Paging, sorting, projection and id bounds are managed here.
             properties: Projection. ``id`` and, with a window, ``window_field`` are added.
             window: ``(begin, end)`` in epoch milliseconds, both inclusive, either
-                may be ``None``. An ``end`` slightly in the past makes the counts a proof.
-            window_field: Timestamp property the window applies to.
+                may be ``None``. Rows without a timestamp are refused then.
+            window_field: Timestamp property the window applies to. Only
+                ``lastModifiedDate`` with an ``end`` in the past keeps records from
+                joining during the load.
             parallel: Ranges read at once, at most the controller's ceiling.
             page_size: Records per request; lowered when a response is too large.
-            block_rows: Most records in one block.
+            block_rows: Most records in one block. Smaller blocks cost more requests.
             resume: Checkpoint of the last stored block of the same query.
-            budget: Hard limit on requests and time, shareable between loads.
+            budget: Hard limit on requests and time, shareable between loads. Every
+                run confirms at least one block with 4 requests, or 6 if the server
+                sends shorter pages than requested.
             on_rate_limit: ``"retry"`` follows the client's retry policy, ``"raise"``
                 ends the load at the first 429 with
                 :attr:`WeclappRateLimitError.wait_seconds`.
             max_response_bytes: Largest decoded response body.
-            max_buffered_bytes: Response bytes held for ranges not yet yielded.
+            max_buffered_bytes: Most page bytes held for ranges not yet yielded, pages
+                being received included. Half of it is for the next block.
             range_attempts: Reads of a range, shrinking each time, before giving up.
             timeout: Per-request timeout; the client's by default.
 
@@ -1362,7 +1368,8 @@ class Weclapp:
             WeclappBudgetExceededError: The budget is used up.
             WeclappRateLimitError: weclapp answered 429 and no retry is left or wanted.
             WeclappRangeError: A range could not be confirmed.
-            WeclappResponseTooLargeError: A single record exceeds the response limit.
+            WeclappResponseTooLargeError: A single record exceeds the response limit
+                or half of ``max_buffered_bytes``.
         """
         if on_rate_limit not in ("retry", "raise"):
             raise ValueError("on_rate_limit must be 'retry' or 'raise'")
