@@ -412,19 +412,22 @@ may change between runs.
 | --- | --- | --- |
 | `parallel` | `4` | Ranges read at once; the client's adaptive controller may allow fewer. |
 | `page_size` | `1000` | Records per request; halved when a response is too large. |
-| `block_rows` | `10000` | Most records in one block. Smaller blocks cost more requests: two per block. |
+| `block_rows` | `10000` | Most records in one block, and the highest page number asked for (see "Range bounds"). Smaller blocks cost more requests: two per block. |
 | `budget` | `None` | `RequestBudget(max_requests=, max_seconds=)`. Counts, repeated reads and retries are charged too, across all threads. One budget can serve several loads. |
 | `on_rate_limit` | `"retry"` | `"raise"` ends the load at the first 429; `exc.wait_seconds` says how long to wait. |
 | `max_response_bytes` | 16 MiB | Largest response body after decompression; reading stops there. |
 | `max_buffered_bytes` | 64 MiB | Most page bytes held for blocks that are not yet delivered, pages being received included. |
 | `range_attempts` | `5` | Reads of one range before the load gives up. |
 
-- An empty result costs three requests, one of up to `page_size` rows four.
-  100,000 rows cost about 122 with the defaults.
+- An empty result costs three requests, one of up to `page_size` small rows
+  four. For larger loads see the table below.
 - Every run confirms at least one block, and so makes progress, if its budget
   allows 4 requests, or 6 if the server sends shorter pages than requested.
   This holds while the data of that block does not change and the run has the
-  budget to itself. Retries and pages that have to be halved cost extra.
+  budget to itself. Retries cost extra. So does every halving of a page that
+  exceeds a size limit: with `page_size=1000` up to 9 more requests, so 15 are
+  enough even if only a single record fits into `max_response_bytes`. A run
+  starts at `page_size` again, so choose a smaller one for such records.
 - `max_buffered_bytes` is split in two halves: one for the next block, one for
   all later ones together. A page that does not fit is cut off on arrival and
   read again in smaller pages. While that happens, each of the `parallel`
@@ -434,9 +437,9 @@ may change between runs.
   you have received is no longer counted.
 - `max_seconds` counts from the creation of the `RequestBudget`. It also ends
   requests whose headers or body stall or only trickle in. The connection of
-  such a request is closed by a background thread, at the latest when the
-  server is silent for longer than the read timeout. Leaving the loop early
-  stops running downloads, but waits for the headers of requests already sent.
+  such a request is shut down at that moment, see "Requests left behind".
+  Leaving the loop early stops running downloads, but waits for the headers of
+  requests already sent.
 - A 429 pauses every thread, as for all other reads. `on_rate_limit="raise"`
   affects only 429; 5xx and network failures still follow the `RetryPolicy`.
 - A caller-owned `session=` works as usual. Its adapters must not retry on
@@ -448,6 +451,55 @@ may change between runs.
 - Errors raised by this method name the entity and status, never filter
   values, record contents or credentials. The loggers of `urllib3` print full
   URLs at `DEBUG` level, so keep them at `INFO` or above.
+
+**Requests by record size.** Measured with a simulated server, 100,000 records
+with consecutive ids, equal record sizes and the default `page_size`,
+`block_rows` and `max_buffered_bytes`. In brackets: the most pages in flight at
+once.
+
+| Size of a record in the response | `parallel=4` | `parallel=8` |
+| --- | --- | --- |
+| 40 bytes | 122 (4) | 122 (8) |
+| 512 bytes | 122 (4) | 130 (8) |
+| 1 KB | 130 (4) | 130 (5) |
+| 2 KB | 130 (3) | 130 (3) |
+| 4 KB | 134 (2) | 134 (2) |
+| 8 KB | 172 (3) | 172 (3) |
+
+Large records fill the memory limit sooner. The load then runs fewer ranges at
+once, so that a block keeps at least seven pages where the memory allows it:
+it takes longer instead of costing more requests. To get the speed back, raise
+`max_buffered_bytes`. With 128 MiB, records of 1 KB reach 8 pages at once and
+records of 4 KB reach 3; with 256 MiB, records of 4 KB reach 4 pages with
+`parallel=4` and 5 with `parallel=8`, for 130 requests. Requesting fewer
+`properties` helps most. Uneven record sizes, changes during the load and
+retries add requests, so leave room in a fixed budget.
+
+**Range bounds.** To find where a block ends, the load asks for a single id:
+`page=<n>&pageSize=1&properties=id&sort=id` together with your filters and
+`id-gt`. `n` is the number of rows the block will have, so it is never higher
+than `block_rows`. This happens about once per block; the last block needs
+none. The server has to honour `sort`, `page` and `pageSize`. If it refuses a
+high page number or answers with an empty page although rows are left, the load
+goes on with lower numbers, and so with smaller blocks, down to `page_size`.
+If that is refused too, the error names `block_rows`: set it to the highest
+page number the server accepts. 401, 403 and 429 are never treated this way.
+
+**Requests left behind.** With `max_seconds`, every request runs in a
+background thread of its own, because `requests` cannot give up a request whose
+headers are still missing. At the time limit the load ends in any case, and the
+slots of the concurrency controller are free at once.
+
+- With the client's own session the connection is shut down at the limit and
+  its thread ends right away. Only a connection that is still being opened
+  lasts until the connect timeout, which is cut to the remaining time; a slow
+  name lookup is limited by the operating system alone.
+- With a caller-owned `session=` this is not possible. Each load that hits the
+  limit can leave up to `parallel` threads and connections behind. They end when
+  the server finishes the headers, closes the connection, or is silent for
+  longer than the read timeout, which is cut to the remaining time as well.
+  A server that keeps trickling headers can hold them longer, and
+  `client.close()` does not close a session it does not own.
 
 See [`examples/export_with_id_ranges.py`](https://github.com/Wals-pro/weclappy/blob/main/examples/export_with_id_ranges.py)
 for a resumable export into SQLite.

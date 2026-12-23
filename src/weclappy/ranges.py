@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, cast
 import requests
 from urllib3.exceptions import DecodeError, HTTPError, ReadTimeoutError
 
+from ._connections import Attempt
 from .concurrency import ConcurrencyController, Permit
 from .entity import JsonDict
 from .errors import (
@@ -85,6 +86,12 @@ _POLL_SECONDS = 0.1
 _CHUNK_BYTES = 64 * 1024
 _MAX_ERROR_BYTES = 64 * 1024
 _CHECKPOINT_VERSION = 1
+_LEAST_PAGES = 7
+"""Pages a block should have: it costs two requests besides them."""
+_SPARE = 0.9
+"""Part of the memory that is planned with; records differ in size."""
+_FINAL = frozenset({401, 403, 429})
+"""Refusals that a lower page number does not change."""
 _KEPT_HEADERS = (
     "Retry-After",
     "X-Weclapp-Wait-Ms",
@@ -389,16 +396,19 @@ class ReadGuard:
         A read timeout only limits the gap between two bytes, and it starts again with
         every byte. Headers that trickle in, or a body that stalls after late headers,
         would outlast any budget, so with a time limit a helper thread does the work.
-        A thread left behind closes its connection as soon as the server lets go.
+        At the limit its connection is shut down, which ends the thread. That needs the
+        client's own session; with another one the thread stays until the server lets go.
         """
         left = None if self.budget is None else self.budget.seconds_left
         if left is None:
             return attempt()
         found: list[requests.Response | BaseException] = []
+        current = Attempt()
 
         def work() -> None:
             try:
-                found.append(attempt())
+                with current.running():
+                    found.append(attempt())
             except BaseException as exc:
                 found.append(exc)
 
@@ -406,6 +416,8 @@ class ReadGuard:
         helper.start()
         helper.join(left)
         if not found:
+            current.abandon()
+            helper.join(_POLL_SECONDS)
             raise requests.exceptions.ReadTimeout("time budget used up")
         result = found.pop()
         if isinstance(result, BaseException):
@@ -713,14 +725,20 @@ class RangeLoader:
         # The first range can always use its half, so it never waits for a later one.
         self.later_bytes = query.max_buffered_bytes // 2
         self.first_bytes = query.max_buffered_bytes - self.later_bytes
-        self.share = max(1, self.later_bytes // query.parallel) * 0.85
+        self.deepest = query.block_rows
+        """Highest page number asked for; lowered when the server refuses it."""
 
     def run(self, *, finished: bool = False) -> Generator[RangeBlock]:
         if finished:
             return
         pool = ThreadPoolExecutor(self.query.parallel, thread_name_prefix="weclappy-range")
         try:
-            yield from self._blocks(pool)
+            try:
+                yield from self._blocks(pool)
+                return
+            except _Halted:
+                pass  # Any thread may notice the end; the caller gets what caused it.
+            raise self.guard.reason or WeclappRangeError("the load was ended")
         finally:
             # Wait for running requests: a follow-up load must not come on top of them.
             self.guard.close()
@@ -745,7 +763,7 @@ class RangeLoader:
                 continue
             if (error := future.exception()) is not None:
                 try:
-                    raise (self.guard.reason if isinstance(error, _Halted) else None) or error
+                    raise error
                 finally:
                     del error, future, item
             outcome = future.result()
@@ -853,9 +871,15 @@ class RangeLoader:
         """Rows ``item`` may have: one block, its share of the memory, whole pages."""
         most = self.query.block_rows if item.most is None else item.most
         if self.row_bytes:
-            most = min(most, max(1, int(self.share / self.row_bytes)))
+            most = min(most, self._room(self.row_bytes))
         most = min(most, self.query.block_rows)
         return most - most % self.per_page if most > self.per_page else most
+
+    def _room(self, row_bytes: float) -> int:
+        """Rows of this size in one block: an equal share of the memory, but whenever half
+        of it allows, enough pages to be worth the counts. Then fewer ranges run at once."""
+        rows = _SPARE * self.later_bytes / row_bytes
+        return max(1, int(rows / self.query.parallel), int(min(rows, _LEAST_PAGES * self.per_page)))
 
     def _fits(self, item: _Range) -> bool:
         """Whether a later range will find room for its rows."""
@@ -887,12 +911,14 @@ class RangeLoader:
             if item.rows <= most and (free is None or need <= free):
                 item.promised = need
                 return 0
+            if item.rows > most:
+                most = min(most, self.deepest)
             if free is None:
                 return most
             if not item.first:
                 return most if item.rows > most and free >= 2 + math.ceil(most / page) else None
             # Spend what is left on a smaller range: one request to cut, one to count.
-            if (rows := min(most, (free - 2) * page)) > 0:
+            if (rows := min(most, self.deepest, (free - 2) * page)) > 0:
                 return rows
             if any(r.running for r in self.queue):
                 return None
@@ -900,13 +926,29 @@ class RangeLoader:
 
     def _split(self, item: _Range, rows: int) -> None:
         """Cut ``rows`` rows off the lower end of ``item``."""
-        cut = self._nth(item.low, item.high, rows)
+        try:
+            cut = self._nth(item.low, item.high, rows)
+        except WeclappAPIError as exc:
+            if exc.status_code is None or exc.status_code < 400 or exc.status_code in _FINAL:
+                raise
+            if not self._shallower(rows, straight=exc.status_code >= 500):
+                exc.add_note(self._depth_hint(rows))
+                raise
+            return
         if cut is None:
-            # Fewer rows than expected. Read them all, but do not ask forever.
+            if not item.first:
+                item.patient = True  # The first range has a right to the requests this takes.
+                return
+            count = self._count(item.low, item.high)
+            if count >= rows:
+                if not self._shallower(rows):
+                    raise WeclappRangeError(self._depth_hint(rows))
+                return
             if item.attempt >= self.query.attempts:
                 raise self._unconfirmed()
-            guess = min(rows, max(0, item.rows - 1))
-            parts = [_Range(item.low, item.high, guess, attempt=item.attempt + 1, most=item.most)]
+            parts = [
+                _Range(item.low, item.high, known=count, attempt=item.attempt + 1, most=item.most)
+            ]
         elif cut == item.high:
             parts = [_Range(item.low, cut, known=rows, attempt=item.attempt, most=item.most)]
         else:
@@ -916,6 +958,20 @@ class RangeLoader:
                 _Range(cut, item.high, max(0, item.rows - rows), attempt=attempt),
             ]
         self._replace(item, parts)
+
+    def _shallower(self, page: int, *, straight: bool = False) -> bool:
+        """Ask for lower page numbers from now on; ``False`` if one page of rows is reached."""
+        if page <= self.per_page:
+            return False
+        self.deepest = self.per_page if straight else max(self.per_page, page // 2)
+        return True
+
+    def _depth_hint(self, page: int) -> str:
+        return (
+            f"weclapp gave no usable answer to page={page} with pageSize=1 for "
+            f"{self.query.path}, which finds the bound of a range; "
+            "set block_rows to the highest page number it accepts"
+        )
 
     # ------------------------------------------------------------ worker threads
     def _work(self, item: _Range) -> _Outcome:
@@ -964,7 +1020,7 @@ class RangeLoader:
             if len(rows) < before:
                 limit = self.first_bytes if item.first else self.later_bytes
                 if item.kept * before > limit * len(rows):
-                    return _Resize(before, max(1, int(self.share * len(rows) / item.kept)))
+                    return _Resize(before, self._room(item.kept / len(rows)))
         if len(rows) == before == self._count(item.low, item.high):
             return _Read(rows)
         if not rows:

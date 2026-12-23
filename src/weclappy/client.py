@@ -21,8 +21,8 @@ from typing import Any, Literal, overload
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import requests
-from requests.adapters import HTTPAdapter
 
+from ._connections import AbandonableAdapter
 from .concurrency import ConcurrencyController, ConcurrencySettings, Signal
 from .entity import JsonDict, WeclappEntity, WeclappResponse
 from .errors import (
@@ -333,7 +333,7 @@ class Weclapp:
         if self._owns_session:
             # The adapter never retries: urllib3 cannot see the HTTP method's
             # semantics, so every retry decision lives in _send().
-            adapter = HTTPAdapter(
+            adapter = AbandonableAdapter(
                 max_retries=0,
                 pool_connections=pool_connections,
                 pool_maxsize=pool_maxsize,
@@ -1350,17 +1350,19 @@ class Weclapp:
                 joining during the load.
             parallel: Ranges read at once, at most the controller's ceiling.
             page_size: Records per request; lowered when a response is too large.
-            block_rows: Most records in one block. Smaller blocks cost more requests.
+            block_rows: Most records in one block and highest ``page`` number asked
+                for. Smaller blocks cost more requests.
             resume: Checkpoint of the last stored block of the same query.
             budget: Hard limit on requests and time, shareable between loads. Every
                 run confirms at least one block with 4 requests, or 6 if the server
-                sends shorter pages than requested.
+                sends shorter pages than requested. Rereads cost extra, see the README.
             on_rate_limit: ``"retry"`` follows the client's retry policy, ``"raise"``
                 ends the load at the first 429 with
                 :attr:`WeclappRateLimitError.wait_seconds`.
             max_response_bytes: Largest decoded response body.
             max_buffered_bytes: Most page bytes held for ranges not yet yielded, pages
-                being received included. Half of it is for the next block.
+                being received included. Half of it is for the next block. With
+                records of several KB it also limits how many ranges run at once.
             range_attempts: Reads of a range, shrinking each time, before giving up.
             timeout: Per-request timeout; the client's by default.
 

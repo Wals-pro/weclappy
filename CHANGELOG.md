@@ -19,6 +19,11 @@ Proposed version: 1.1.0. Additive only; existing calls behave as in 1.0.1.
 - `on_rate_limit="raise"` ends such a load at the first 429 instead of
   retrying; `WeclappRateLimitError.wait_seconds` holds the waiting time.
 - Hard limits for the size of a response and for buffered responses.
+- With large records, `iter_id_ranges` runs fewer ranges at once instead of
+  cutting smaller blocks, so the number of requests stays nearly the same.
+- A server that refuses high page numbers leads to smaller blocks.
+- The client's own session shuts down requests that a time limit has ended, so
+  no threads or connections stay behind.
 - Checkpoints carry a version and a checksum; damaged ones are refused.
 - `RangeBlock`, `RangeCheckpoint`, `WeclappRangeError`,
   `WeclappBudgetExceededError` and `WeclappResponseTooLargeError`. Errors of
