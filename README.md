@@ -512,12 +512,13 @@ slots of the concurrency controller are free at once.
   `client.close()` does not close a session it does not own.
 
 **Connections.** Every load opens connections of its own and closes them at its
-end. It shares them neither with other calls of the client nor with another load
-that runs at the same time, so a time limit never interrupts a request outside
-its load. Headers, cookies, authentication, TLS verification, proxies, timeouts
-and retries are those of the client; `pool_connections` and `pool_maxsize` apply
-to each load. `client.close()` also closes the connections of loads that are
-still running or were left unfinished.
+end, also after a refused request or a dropped connection. It shares them
+neither with other calls of the client nor with another load that runs at the
+same time, so a time limit never interrupts a request outside its load. Headers,
+cookies, authentication, TLS verification, proxies, timeouts and retries are
+those of the client; `pool_connections` and `pool_maxsize` apply to each load.
+`client.close()` also closes the connections of loads that are still running or
+were left unfinished.
 
 A caller-owned `session=` is used exactly as it is, with its own adapters and
 connections. Loads then share them with everything else that uses the session,

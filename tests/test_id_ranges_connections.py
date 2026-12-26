@@ -5,6 +5,7 @@ Real local servers, because the connections themselves are what is tested.
 
 from __future__ import annotations
 
+import gc
 import json
 import shutil
 import socket
@@ -36,6 +37,8 @@ from weclappy import (
     WeclappAPIError,
     WeclappBudgetExceededError,
     WeclappError,
+    WeclappRateLimitError,
+    WeclappTransportError,
     ranges,
 )
 from weclappy._connections import Attempt
@@ -445,6 +448,163 @@ def test_the_connections_of_a_load_are_closed(way: str) -> None:
         load.close()
         assert client._loads == set()
         client.close()
+
+
+@pytest.fixture
+def no_collection() -> Iterator[None]:
+    """Without the garbage collector, only what the load closes itself is closed."""
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+
+
+@pytest.mark.usefixtures("no_collection")
+@pytest.mark.parametrize("timed", [False, True])
+@pytest.mark.parametrize(
+    ("fault", "asked", "retries", "expected"),
+    [
+        (400, "page", 1, WeclappAPIError),
+        (404, "page", 1, WeclappAPIError),
+        (429, "page", 1, WeclappRateLimitError),
+        (503, "page", 1, WeclappAPIError),
+        ("drop", "page", 0, WeclappTransportError),
+        # The load recovers from these: by a retry or with smaller blocks.
+        ("drop", "page", 1, None),
+        (400, "bound", 1, None),
+        (404, "bound", 1, None),
+    ],
+)
+def test_nothing_stays_open_after_a_failed_request(
+    fault: int | str, asked: str, retries: int, expected: type[WeclappError] | None, timed: bool
+) -> None:
+    failed: list[int] = []
+
+    def hook(web: Web, handler: BaseHTTPRequestHandler, path: str, query: dict[str, str]) -> bool:
+        kind = "bound" if query.get("pageSize") == "1" else "page"
+        if path != "article" or kind != asked or (asked == "page" and query.get("id-gt") != "20"):
+            return False
+        failed.append(1)
+        if expected is None and len(failed) > 1:
+            return False
+        if isinstance(fault, int):
+            web.reply(handler, {}, fault)
+            return True
+        # The connection of the other thread survives and is idle afterwards.
+        settles(lambda: web.open > 1)
+        handler.close_connection = True
+        handler.connection.shutdown(socket.SHUT_RDWR)
+        return True
+
+    policy = RetryPolicy(max_retries=retries, backoff_factor=0.0)
+    with web(hook) as target, Weclapp(target.url, "token", retry_policy=policy) as client:
+        budget = RequestBudget(max_seconds=30) if timed else None
+        load = client.iter_id_ranges("article", on_rate_limit="raise", budget=budget, **SMALL)
+        if expected is None:
+            assert len(ids(load)) == ROWS
+        else:
+            with pytest.raises(expected) as caught:
+                ids(load)
+            status = getattr(caught.value, "status_code", None)
+            assert status == (None if fault == "drop" else fault)
+        assert failed
+        assert settles(lambda: target.open == 0)  # before client.close()
+
+
+@pytest.mark.usefixtures("no_collection")
+@pytest.mark.parametrize("way", ["load", "client"])
+def test_closing_an_unfinished_load_leaves_nothing_open_after_a_failure(way: str) -> None:
+    refused = threading.Event()
+
+    def hook(web: Web, handler: BaseHTTPRequestHandler, path: str, query: dict[str, str]) -> bool:
+        if query.get("pageSize") != "1" or refused.is_set():
+            return False
+        refused.set()
+        web.reply(handler, {}, 400)
+        return True
+
+    with web(hook) as target:
+        client = Weclapp(target.url, "token")
+        load = client.iter_id_ranges("article", **SMALL)
+        try:
+            next(load)
+            assert refused.is_set()
+            assert target.open > 0
+            (load if way == "load" else client).close()
+            assert settles(lambda: target.open == 0)
+        finally:
+            load.close()
+            client.close()
+
+
+@pytest.mark.parametrize("ending", ["refused", "closed"])
+def test_the_end_of_a_load_leaves_a_second_load_alone(ending: str) -> None:
+    """The second load has a request under way while the first one ends."""
+    waiting, ended = threading.Event(), threading.Event()
+
+    def hook(web: Web, handler: BaseHTTPRequestHandler, path: str, query: dict[str, str]) -> bool:
+        if path == "party" and not waiting.is_set():
+            waiting.set()
+            ended.wait(5)
+        if path == "article" and ending == "refused" and "id-gt" in query:
+            web.reply(handler, {}, 400)
+            return True
+        return False
+
+    metrics: list[RequestMetrics] = []
+    found: list[int] = []
+    with web(hook) as target, Weclapp(target.url, "token", on_response=metrics.append) as client:
+        second = threading.Thread(
+            target=lambda: found.extend(ids(client.iter_id_ranges("party", **SMALL)))
+        )
+        second.start()
+        assert waiting.wait(5)
+        first = client.iter_id_ranges("article", **SMALL)
+        if ending == "refused":
+            with pytest.raises(WeclappAPIError):
+                ids(first)
+        else:
+            next(first)
+            first.close()
+        ended.set()
+        second.join(10)
+        assert found == list(range(1, ROWS + 1))
+        assert [m for m in metrics if "party" in m.path and (m.error or m.attempt > 1)] == []
+
+
+def test_closing_the_client_does_not_strand_a_request_waiting_for_a_connection() -> None:
+    """One connection for two threads: one reads while the other waits for its turn."""
+    busy, closed = threading.Event(), threading.Event()
+
+    def hook(_: Web, handler: BaseHTTPRequestHandler, path: str, query: dict[str, str]) -> None:
+        if path == "article" and query.get("id-gt") == "20" and not busy.is_set():
+            busy.set()
+            closed.wait(5)
+
+    metrics: list[RequestMetrics] = []
+    found: list[int] = []
+    with web(hook) as target:
+        controller = ConcurrencyController(ConcurrencySettings())  # outlives the client
+        client = Weclapp(
+            target.url,
+            "token",
+            concurrency=controller,
+            pool_maxsize=1,
+            on_response=metrics.append,
+        )
+        load = client.iter_id_ranges("article", **SMALL)
+        reader = threading.Thread(target=lambda: found.extend(ids(load)), daemon=True)
+        reader.start()
+        assert busy.wait(5)
+        time.sleep(0.1)  # let the other thread queue up
+        client.close()
+        closed.set()
+        reader.join(10)
+        assert found == list(range(1, ROWS + 1))
+        assert [m for m in metrics if m.error or m.attempt > 1] == []
+        assert settles(lambda: target.open == 0)
 
 
 # ------------------------------------------------------------------ requests given up

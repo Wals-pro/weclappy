@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import socket
 import threading
-from collections.abc import Generator
+import weakref
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from functools import cache
+from queue import Empty
 from typing import Any
 
 import requests
@@ -82,25 +84,70 @@ def _reporting(pool: type[HTTPConnectionPool]) -> type[HTTPConnectionPool]:
     return type("_Pool", (pool,), {"ConnectionCls": connection})
 
 
-def _follow(manager: Any) -> None:
-    # A new dict: the old one belongs to urllib3 and serves everyone.
-    pools = manager.pool_classes_by_scheme
-    manager.pool_classes_by_scheme = {scheme: _reporting(pool) for scheme, pool in pools.items()}
+def _close_idle(pool: HTTPConnectionPool) -> None:
+    """Close the connections waiting in ``pool``, which stays usable.
+
+    ``pool.close()`` would fail a request about to take a connection, and leave one that
+    waits for a free connection waiting forever.
+    """
+    slots = pool.pool
+    if slots is None:
+        return
+    taken = 0
+    with suppress(Empty):
+        while True:
+            connection = slots.get(block=False)
+            taken += 1
+            if connection is not None:
+                connection.close()
+    for _ in range(taken):
+        slots.put(None, block=False)  # urllib3 opens a new connection for an empty slot
 
 
 class AbandonableAdapter(HTTPAdapter):
     """The standard adapter with connections that follow an :class:`Attempt`."""
 
     def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+        # Weak, so that a pool urllib3 drops during the load can go at once.
+        self._pools: weakref.WeakSet[HTTPConnectionPool] = weakref.WeakSet()
+        self._pools_lock = threading.Lock()
         super().init_poolmanager(*args, **kwargs)
-        _follow(self.poolmanager)
+        self._follow(self.poolmanager)
 
     def proxy_manager_for(self, proxy: str, **kwargs: Any) -> Any:
         known = proxy in self.proxy_manager
         manager = super().proxy_manager_for(proxy, **kwargs)
         if not known:
-            _follow(manager)
+            self._follow(manager)
         return manager
+
+    def _follow(self, manager: Any) -> None:
+        # A new dict: the old one belongs to urllib3 and serves everyone.
+        pools = manager.pool_classes_by_scheme
+        manager.pool_classes_by_scheme = {
+            scheme: self._noting(_reporting(pool)) for scheme, pool in pools.items()
+        }
+
+    def _noting(self, pool: type[HTTPConnectionPool]) -> Callable[..., HTTPConnectionPool]:
+        def create(*args: Any, **kwargs: Any) -> HTTPConnectionPool:
+            made = pool(*args, **kwargs)
+            with self._pools_lock:
+                self._pools.add(made)
+            return made
+
+        return create
+
+    def close(self) -> None:
+        """Close every idle connection now.
+
+        The standard adapter only forgets its pools. Their connections stay open for as long
+        as anything refers to the pool, such as the traceback of a failed request.
+        """
+        with self._pools_lock:
+            pools = list(self._pools)
+        for pool in pools:
+            _close_idle(pool)
+        super().close()
 
 
 class LoadConnections:
