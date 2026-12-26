@@ -9,7 +9,7 @@ import re
 import threading
 import time
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -23,16 +23,34 @@ from urllib.parse import quote, urlencode, urljoin, urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 
+from ._connections import LoadConnections
 from .concurrency import ConcurrencyController, ConcurrencySettings, Signal
 from .entity import JsonDict, WeclappEntity, WeclappResponse
 from .errors import (
     WeclappAPIError,
     WeclappNotFoundError,
     WeclappPaginationError,
+    WeclappRateLimitError,
+    WeclappResponseTooLargeError,
     WeclappTransportError,
 )
 from .metrics import ClientStats, RequestMetrics, StatsSnapshot
 from .mime import infer_content_type
+from .ranges import (
+    DEFAULT_BLOCK_ROWS,
+    DEFAULT_MAX_BUFFERED_BYTES,
+    DEFAULT_MAX_RESPONSE_BYTES,
+    RangeBlock,
+    RangeCheckpoint,
+    RangeLoader,
+    RangeQuery,
+    RateLimitMode,
+    ReadGuard,
+    RequestBudget,
+    TimeWindow,
+    value_free_http_error,
+    value_free_transport_error,
+)
 from .retry import (
     RetryDecision,
     RetryPolicy,
@@ -213,8 +231,9 @@ class Weclapp:
         on_response: Hook called with :class:`~weclappy.metrics.RequestMetrics`
             after every physical attempt, including failed ones.
         user_agent: ``User-Agent`` header; defaults to ``weclappy/<version>``.
-        pool_connections: Connection pools kept by the default adapter.
-        pool_maxsize: Connections per pool kept by the default adapter.
+        pool_connections: Connection pools kept by the default adapter and by each
+            :meth:`iter_id_ranges` load.
+        pool_maxsize: Connections per pool, likewise.
         slow_threshold_ms: Successful requests at or above this duration log as slow.
     """
 
@@ -313,6 +332,10 @@ class Weclapp:
         if self.request_timeout_ms is not None:
             default_headers["X-Weclapp-Request-Timeout-Ms"] = str(self.request_timeout_ms)
         self.session.headers.update(default_headers)
+        self._pool_sizes = (pool_connections, pool_maxsize)
+        self._adapter: HTTPAdapter | None = None
+        self._loads: set[LoadConnections] = set()
+        """Connections of the running :meth:`iter_id_ranges` loads."""
         if self._owns_session:
             # The adapter never retries: urllib3 cannot see the HTTP method's
             # semantics, so every retry decision lives in _send().
@@ -324,6 +347,7 @@ class Weclapp:
             )
             self.session.mount("http://", adapter)
             self.session.mount("https://", adapter)
+            self._adapter = adapter
 
     # ------------------------------------------------------------ constructors
     @classmethod
@@ -339,6 +363,8 @@ class Weclapp:
         """Release pooled connections and, for an owned controller, wake its waiters."""
         if self._owns_session:
             self.session.close()
+        for connections in self._loads.copy():
+            connections.close()
         if self._owns_controller:
             self.concurrency.close()
 
@@ -440,12 +466,17 @@ class Weclapp:
             return path.endswith(_READ_POST_SUFFIXES) or path.endswith("batch/query")
         return False
 
-    def _send(self, method: str, url: str, **kwargs: Any) -> Any:
-        """Execute one logical request: permits, retries, metrics, parsing."""
+    def _send(self, method: str, url: str, *, guard: ReadGuard | None = None, **kwargs: Any) -> Any:
+        """Execute one logical request: permits, retries, metrics, parsing.
+
+        ``guard`` applies the limits of one :meth:`iter_id_ranges` load to every
+        attempt. It returns the raw body and raises errors without values.
+        """
         kwargs.setdefault("timeout", self.timeout)
         # 307/308 would replay a write body; redirects are surfaced instead.
         kwargs.setdefault("allow_redirects", False)
         path = urlsplit(url).path
+        full_timeout: Timeout = kwargs["timeout"]
         is_read = self._is_read(method, path)
         state = RetryState()
         attempt = 0
@@ -455,6 +486,14 @@ class Weclapp:
             response: requests.Response | None = None
             decision: RetryDecision = RetryDecision(retry=False)
             error_name: str | None = None
+            if guard is not None:
+                kwargs["timeout"] = guard.cap(full_timeout)
+                server_timeout = self._request_timeout_header(kwargs["timeout"])
+                if server_timeout is not None:
+                    kwargs["headers"] = {
+                        **(kwargs.get("headers") or {}),
+                        "X-Weclapp-Request-Timeout-Ms": str(server_timeout),
+                    }
             try:
                 outgoing = OutgoingRequest(
                     method=method,
@@ -470,36 +509,65 @@ class Weclapp:
                 if outgoing.params is not None:
                     kwargs["params"] = outgoing.params
                 permit = (
-                    self.concurrency.acquire(timeout=_read_timeout(kwargs["timeout"]))
+                    guard.acquire(self.concurrency, _read_timeout(kwargs["timeout"]))
+                    if guard is not None
+                    else self.concurrency.acquire(timeout=_read_timeout(kwargs["timeout"]))
                     if is_read
                     else nullcontext()
                 )
                 if not is_read:
                     self.concurrency.wait_for_cooldown(timeout=_read_timeout(kwargs["timeout"]))
                 with permit:
-                    response = self.session.request(method, url, **kwargs)
+                    response = (
+                        self.session.request(method, url, **kwargs)
+                        if guard is None
+                        else guard.fetch(self.session, method, url, kwargs)
+                    )
+            except WeclappResponseTooLargeError as exc:
+                self.concurrency.observe(Signal.OK)
+                self._record(method, path, None, started, attempt, decision, type(exc).__name__)
+                raise
             except requests.RequestException as exc:
                 error_name = type(exc).__name__
                 decision = decide_for_exception(self.retry_policy, state, exc, is_read=is_read)
                 self.concurrency.observe(Signal.ERROR)
                 self._record(method, path, None, started, attempt, decision, error_name)
-                if decision.retry:
+                if guard is not None:
+                    guarded_error = value_free_transport_error(method, path, exc)
+                elif decision.retry:
                     self._log_retry(method, path, decision, state.total)
                     time.sleep(decision.delay)
                     continue
-                raise self._transport_error(method, path, exc) from exc
+                else:
+                    raise self._transport_error(method, path, exc) from exc
 
+            if response is None:
+                # Outside the handler: a chained cause would carry the full URL.
+                assert guard is not None
+                if decision.retry:
+                    self._log_retry(method, path, decision, state.total)
+                    guard.pause(decision.delay)
+                    continue
+                guard.check()
+                raise guarded_error
             signal = ConcurrencyController.signal_from_response(
                 response.status_code, response.headers, self.concurrency.settings
             )
             if 200 <= response.status_code < 300:
                 self.concurrency.observe(signal)
                 self._record(method, path, response, started, attempt, decision, None)
+                if guard is not None:
+                    return response.content
                 return self._parse_success_response(response)
 
-            decision = decide_for_response(self.retry_policy, state, response, is_read=is_read)
+            limited = response.status_code == 429
+            decision = (
+                RetryDecision(retry=False)
+                if limited and guard is not None and guard.raise_on_rate_limit
+                else decide_for_response(self.retry_policy, state, response, is_read=is_read)
+            )
             cooldown = None
-            if response.status_code == 429:
+            if limited:
                 # A retrying read pauses everyone for exactly its own delay; a
                 # write or an exhausted budget still starts the shared cooldown.
                 cooldown = (
@@ -507,13 +575,23 @@ class Weclapp:
                     if decision.retry
                     else rate_limit_cooldown(self.retry_policy, response, state)
                 )
+            refusal: WeclappAPIError | None = None
+            if guard is not None and not decision.retry:
+                refusal = value_free_http_error(method, path, response)
+                if isinstance(refusal, WeclappRateLimitError):
+                    refusal.wait_seconds = max(refusal.wait_seconds or 0.0, cooldown or 0.0)
+                    if guard.raise_on_rate_limit:
+                        guard.halt(refusal)
             self.concurrency.observe(signal, cooldown=cooldown)
             self._record(method, path, response, started, attempt, decision, None)
             if decision.retry:
                 self._log_retry(method, path, decision, state.total)
-                time.sleep(decision.delay)
+                if guard is not None:
+                    guard.pause(decision.delay)
+                else:
+                    time.sleep(decision.delay)
                 continue
-            raise self._http_error(method, path, response)
+            raise refusal or self._http_error(method, path, response)
 
     # ------------------------------------------------------------- diagnostics
     def _record(
@@ -1242,6 +1320,112 @@ class Weclapp:
             if len(rows) < page_size:
                 return
             last_id = str(last_row_id)
+
+    def iter_id_ranges(
+        self,
+        entity: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        properties: str | Iterable[str] | None = None,
+        window: TimeWindow | None = None,
+        window_field: str = "lastModifiedDate",
+        parallel: int = 4,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        block_rows: int = DEFAULT_BLOCK_ROWS,
+        resume: RangeCheckpoint | None = None,
+        budget: RequestBudget | None = None,
+        on_rate_limit: RateLimitMode = "retry",
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        max_buffered_bytes: int = DEFAULT_MAX_BUFFERED_BYTES,
+        range_attempts: int = 5,
+        timeout: Timeout | None = None,
+    ) -> Generator[RangeBlock]:
+        """Read id ranges side by side and yield them in id order, each proven by counts.
+
+        Every yielded block has been counted, read until nothing can follow and
+        counted again, with the same number each time. No record that matches
+        during the whole load is missing. The load is finished only when a block with
+        ``complete=True`` arrives; every other end raises. See
+        :mod:`weclappy.ranges` for the guarantees.
+
+        Args:
+            entity: Entity name; its ids must be numeric.
+            params: Filters. Paging, sorting, projection and id bounds are managed here.
+            properties: Projection. ``id`` and, with a window, ``window_field`` are added.
+            window: ``(begin, end)`` in epoch milliseconds, both inclusive, either
+                may be ``None``. Rows without a timestamp are refused then.
+            window_field: Timestamp property the window applies to. Only
+                ``lastModifiedDate`` with an ``end`` in the past keeps records from
+                joining during the load.
+            parallel: Ranges read at once, at most the controller's ceiling.
+            page_size: Records per request; lowered when a response is too large.
+            block_rows: Most records in one block and highest ``page`` number asked
+                for. Smaller blocks cost more requests.
+            resume: Checkpoint of the last stored block of the same query.
+            budget: Hard limit on requests and time, shareable between loads. Every
+                run confirms at least one block with 4 requests, or 6 if the server
+                sends shorter pages than requested, as long as pages and blocks fit
+                into the byte limits. Otherwise it takes more, see the README.
+            on_rate_limit: ``"retry"`` follows the client's retry policy, ``"raise"``
+                ends the load at the first 429 with
+                :attr:`WeclappRateLimitError.wait_seconds`.
+            max_response_bytes: Largest decoded response body.
+            max_buffered_bytes: Most page bytes held for ranges not yet yielded, pages
+                being received included. Half of it is for the next block. With
+                records of several KB it also limits how many ranges run at once.
+            range_attempts: Reads of a range, shrinking each time, before giving up.
+            timeout: Per-request timeout; the client's by default.
+
+        Raises:
+            WeclappBudgetExceededError: The budget is used up.
+            WeclappRateLimitError: weclapp answered 429 and no retry is left or wanted.
+            WeclappRangeError: A range could not be confirmed.
+            WeclappResponseTooLargeError: A single record exceeds the response limit
+                or half of ``max_buffered_bytes``.
+        """
+        if on_rate_limit not in ("retry", "raise"):
+            raise ValueError("on_rate_limit must be 'retry' or 'raise'")
+        if (
+            isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_response_bytes < 1
+        ):
+            raise ValueError("max_response_bytes must be a positive integer")
+        query = RangeQuery.build(
+            self,
+            entity,
+            params,
+            properties=properties,
+            window=window,
+            window_field=window_field,
+            parallel=parallel,
+            page_size=page_size,
+            block_rows=block_rows,
+            max_buffered_bytes=max_buffered_bytes,
+            attempts=range_attempts,
+            timeout=None if timeout is None else _validate_timeout(timeout),
+        )
+        if resume is not None and resume.query != query.fingerprint:
+            raise ValueError("the checkpoint belongs to a different query, window or tenant")
+        guard = ReadGuard(budget, max_response_bytes, on_rate_limit)
+        after = 0 if resume is None else resume.after
+        loader = RangeLoader(self, query, guard, after)
+        return self._run_load(loader, guard, finished=resume is not None and resume.complete)
+
+    def _run_load(
+        self, loader: RangeLoader, guard: ReadGuard, *, finished: bool
+    ) -> Generator[RangeBlock]:
+        """Run a load on connections of its own and close them at its end."""
+        if self._adapter is None:
+            yield from loader.run(finished=finished)
+            return
+        connections = guard.connections = LoadConnections(self._adapter, *self._pool_sizes)
+        self._loads.add(connections)
+        try:
+            yield from loader.run(finished=finished)
+        finally:
+            self._loads.discard(connections)
+            connections.close()
 
     # ------------------------------------------------- unofficial read endpoints
     @overload
