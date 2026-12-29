@@ -4,7 +4,6 @@
 | --- | --- |
 | [../README.md](../README.md) | Reference for the public API, configuration and migration from 0.x |
 | [load-management.md](load-management.md) | weclapp's load-management contract, the adaptive controller, the retry policy and sandbox measurements |
-| [review-and-roadmap-v1.0.0.md](review-and-roadmap-v1.0.0.md) | Review of 0.6.0/0.7.0 and the design decisions behind 1.0.0 (German, internal) |
 | `weclapp-openapi.yaml`, `weclapp-openapi.json` | weclapp API v2 OpenAPI snapshots (see below) |
 
 The OpenAPI snapshots are not part of the published package.

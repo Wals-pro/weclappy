@@ -78,15 +78,5 @@ patch version; never try to replace a file.
 
 ## Consumer pin checklist
 
-Update and test the known consumers after every minor or major release.
-Each change goes through the consumer's own pull request and CI.
-
-| Consumer | Pin before 1.0 | Target | Check before bumping |
-| --- | --- | --- | --- |
-| `weclapp-mcp` | `==0.6.0` | `weclappy>=1.0,<2` | Replace `_send_request(...)` with `client.request(...)`; replace the session swap with `Weclapp(session=...)` and `before_request`/`on_response`; keep `threaded=False` where the tenant circuit breaker and the `context.call` timeout must apply; Python ≥ 3.12 in the image. |
-| `walspro.tradehub` | pyproject `>=0.6.0,<0.7`; deployed `functions/requirements.txt` `==0.4.1` | `weclappy>=1.0,<2` in both files | Align the deployed pin with the codebase; remove the own `RetryingWeclappClient` retry layer for writes (weclappy no longer retries writes, and stacking retries multiplies load); test the cursor scan with `sort=lastModifiedDate` + `limit` under `threaded="auto"`. |
-| `walspro.weclapp.n8n-cicd` | `>=0.1.0` | `weclappy~=1.0` | Find absolute base URLs passed as `endpoint` and make them relative; replace `WeclappEntity._unwrap` with `unwrap()`/`to_payload()`; `max_workers` > 10 needs `Weclapp(max_concurrency=...)`; replace direct `session.get/post` with `request()`. |
-| `walspro.multicarrier` (4Fulfillment) | `~=0.3.1` | `weclappy>=1.0,<2` | Replace `session.request` + `_check_response` + `_send_request` with `request()`; keep `sort=-lastModifiedDate` explicit (the `sort=id` default only applies when no sort is given). |
-
-Also check unpinned or loosely pinned users (Docker images that install
-`weclappy` without a version) and pin them to `>=1.0,<2` before they rebuild.
+Update and test the known consumers after every minor or major release, each
+through its own pull request and CI, and pin unpinned consumers to `>=1.0,<2`.
