@@ -4,7 +4,7 @@ Three layers, usable independently:
 
 * :class:`FakeTenant` - pure request routing over in-memory tables. It
   emulates list reads (``page``/``pageSize``/``sort``/``id-eq``/``id-in``/
-  ``id-gt``/``properties``/``additionalProperties``/
+  ``id-gt``/``*-ge``/``*-le``/``properties``/``additionalProperties``/
   ``includeReferencedEntities``), ``GET {entity}/count``, the unofficial
   ``POST {entity}/query``, ``POST {entity}/count`` and ``POST batch/query``,
   ``GET meta/openapi.yaml`` and writes. It records every request as a
@@ -215,6 +215,10 @@ class FakeTenant:
             elif key.endswith("-eq"):
                 name = key[: -len("-eq")]
                 rows = [r for r in rows if str(r.get(name)) == value]
+            elif key.endswith("-ge"):
+                rows = [r for r in rows if int(r[key[:-3]]) >= int(value)]
+            elif key.endswith("-le"):
+                rows = [r for r in rows if int(r[key[:-3]]) <= int(value)]
         sort = query.get("sort")
         if sort in ("id", "-id"):
             rows.sort(key=lambda r: int(r["id"]), reverse=sort == "-id")

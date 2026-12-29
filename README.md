@@ -33,6 +33,9 @@ print(orders[0].customer.name)  # customerId resolves to the referenced party
   pages exist, fetches the rest concurrently in page order, sorts by `id` by
   default and raises on duplicates or a shortfall. `iter_keyset` streams exports
   that never lose a row. `max_records` refuses runaway reads before they start.
+- **Parallel exports you can resume.** `iter_id_ranges` reads several id ranges
+  at once, confirms each one by counting before and after, and yields finished
+  blocks with a checkpoint. Requests and run time have hard limits.
 - **Batching the way weclapp recommends.** `get_by_ids` and
   `get_all(strategy="ids")` read ids first and then rows in `id-in` chunks sized
   from sandbox measurements (500 ids, 8 KB URLs). 3,721 articles in 0.6 s with
@@ -339,6 +342,192 @@ makes it the right iterator for long exports and reports. `params` must not
 contain `page`, `sort`, `orderBy` or `id-gt`; `id` must be in the projection.
 Pass `start_after="<id>"` to resume an interrupted export.
 
+### `iter_id_ranges`
+
+For large exports that should run in parallel, survive an interruption and
+prove that nothing is missing:
+
+```python
+import time
+
+from weclappy import RangeCheckpoint, RequestBudget
+
+end = int(time.time() * 1000) - 60_000  # one minute ago
+saved = load_checkpoint()  # your storage; None on the first run
+
+for block in client.iter_id_ranges(
+    "article",
+    {"active-eq": "true"},
+    properties=["articleNumber", "name"],
+    window=(None, end),
+    parallel=4,
+    resume=RangeCheckpoint.from_json(saved) if saved else None,
+    budget=RequestBudget(max_requests=2_000, max_seconds=600),
+):
+    store(block.rows, block.checkpoint.to_json())  # one transaction
+```
+
+**What a block guarantees.** Its id range was counted, read and counted again,
+and both counts matched the rows. Reading goes on up to the upper id bound of
+the range or until a page comes back empty; a count or a short page never ends
+it, and neither does a count of zero. If the numbers do not match, the range is
+split and read again; after `range_attempts` rounds the load raises
+`WeclappRangeError`. Blocks arrive in ascending id order without gaps or
+duplicates. The load is finished only when a block with `complete=True` has
+arrived. Every other end is an exception, and the confirmed blocks before it
+have already been delivered. The last block can be empty.
+
+**Choose the window.** `window=(begin, end)` filters `lastModifiedDate` (or
+`window_field`) in epoch milliseconds, both ends inclusive. A finished load
+contains every record that matched the query from start to finish, with any
+window or none. What happens to records that start or stop matching meanwhile
+depends on the time field:
+
+| Window | Records that change during the load |
+| --- | --- |
+| `lastModifiedDate` with an `end` in the past | Can only leave the set, never join it. The next window picks them up. Precondition: every change that matters to your filters renews `lastModifiedDate`. |
+| `createdDate` or another field with an `end` in the past | An edit can move a record into or out of your filters. It may be missing or included, and the next window over the same field does not pick it up. Precondition for a stable set: the filters use only values that never change. |
+| No window, or only a `begin` | New and changed records may be missing or included. Precondition for a stable set: nobody writes during the load. |
+
+Let consecutive windows overlap, for example by five minutes: begin the next
+one a little before the old `end`. A record can become visible slightly after
+its timestamp, and without an overlap it would fall between two windows. Store
+rows by `id`, so that reading one twice does no harm. Records deleted after
+their block was delivered are not reported; reconcile deletions separately.
+With a window, a row without a timestamp in `window_field` raises
+`WeclappRangeError`.
+
+**Resume.** Store the rows and `block.checkpoint` in one transaction and pass
+the checkpoint back as `resume=`. It belongs to exactly one query: tenant,
+entity, filters, projection and window must be the same, so store the window
+too. A foreign checkpoint raises `ValueError`, and so does one that is damaged,
+mixed from two others or of an unknown version. The checksum finds accidents.
+It has no secret and does not protect against deliberate forgery, so keep
+checkpoints where only you can write. `parallel`, `page_size` and `block_rows`
+may change between runs.
+
+**Limits.** All of them are set by the caller:
+
+| Argument | Default | Effect |
+| --- | --- | --- |
+| `parallel` | `4` | Ranges read at once; the client's adaptive controller may allow fewer. |
+| `page_size` | `1000` | Records per request; halved when a response is too large. |
+| `block_rows` | `10000` | Most records in one block, and the highest page number asked for (see "Range bounds"). Smaller blocks cost more requests: two per block. |
+| `budget` | `None` | `RequestBudget(max_requests=, max_seconds=)`. Counts, repeated reads and retries are charged too, across all threads. One budget can serve several loads. |
+| `on_rate_limit` | `"retry"` | `"raise"` ends the load at the first 429; `exc.wait_seconds` says how long to wait. |
+| `max_response_bytes` | 16 MiB | Largest response body after decompression; reading stops there. |
+| `max_buffered_bytes` | 64 MiB | Most page bytes held for blocks that are not yet delivered, pages being received included. |
+| `range_attempts` | `5` | Reads of one range before the load gives up. |
+
+- An empty result costs three requests, one of up to `page_size` small rows
+  four. For larger loads see the table below.
+- Every run confirms at least one block, and so makes progress, if its budget
+  allows 4 requests, or 6 if the server sends shorter pages than requested.
+  Conditions: a page of `page_size` records fits into `max_response_bytes`, and
+  `block_rows` records fit into half of `max_buffered_bytes` (with the defaults:
+  records of up to about 3 KB). The data of that block does not change, the run
+  has the budget to itself, and nothing has to be retried.
+- If pages or blocks do not fit, the load cuts them smaller and reads again.
+  There is no fixed smallest budget then; it depends on the data. Measured with
+  a simulated server, `page_size=1000`, records between about 20 and 420 bytes
+  in random order, and either `max_response_bytes` or half of
+  `max_buffered_bytes` just large enough for 1 to 30 of the largest records: up
+  to 52 requests for one block. Every run starts at `page_size` again, so choose
+  `page_size` and `block_rows` that fit. If a run uses up its budget without
+  delivering a block, the next one needs a larger budget.
+- `max_buffered_bytes` is split in two halves: one for the next block, one for
+  all later ones together. A page that does not fit is cut off on arrival and
+  read again in smaller pages. While that happens, each of the `parallel`
+  requests can hold one more chunk of at most 64 KiB. A single record larger
+  than half the limit raises `WeclappResponseTooLargeError`. The limit counts
+  response bytes; parsed Python objects take more memory than that, and a block
+  you have received is no longer counted.
+- `max_seconds` counts from the creation of the `RequestBudget`. It also ends
+  requests whose headers or body stall or only trickle in. The connection of
+  such a request is shut down at that moment, see "Requests left behind".
+  Leaving the loop early stops running downloads, but waits for the headers of
+  requests already sent.
+- A 429 pauses every thread, as for all other reads. `on_rate_limit="raise"`
+  affects only 429; 5xx and network failures still follow the `RetryPolicy`.
+- A caller-owned `session=` works as usual. Its adapters must not retry on
+  their own: such retries are invisible to the budget.
+- Rows are plain dicts as weclapp sends them, with custom attributes still in
+  `customAttributes`. `id` and the window field are always part of the
+  projection. Paging, sorting, id bounds, `additionalProperties` and
+  `includeReferencedEntities` are refused in `params`.
+- Errors raised by this method name the entity and status, never filter
+  values, record contents or credentials. The loggers of `urllib3` print full
+  URLs at `DEBUG` level, so keep them at `INFO` or above.
+
+**Requests by record size.** Measured with a simulated server, 100,000 records
+with consecutive ids, equal record sizes and the default `page_size`,
+`block_rows` and `max_buffered_bytes`. In brackets: the most pages in flight at
+once.
+
+| Size of a record in the response | `parallel=4` | `parallel=8` |
+| --- | --- | --- |
+| 40 bytes | 122 (4) | 122 (8) |
+| 512 bytes | 122 (4) | 130 (8) |
+| 1 KB | 130 (4) | 130 (5) |
+| 2 KB | 130 (3) | 130 (3) |
+| 4 KB | 134 (2) | 134 (2) |
+| 8 KB | 172 (3) | 172 (3) |
+
+Large records fill the memory limit sooner. The load then runs fewer ranges at
+once, so that a block keeps at least seven pages where the memory allows it:
+it takes longer instead of costing more requests. To get the speed back, raise
+`max_buffered_bytes`. With 128 MiB, records of 1 KB reach 8 pages at once and
+records of 4 KB reach 3; with 256 MiB, records of 4 KB reach 4 pages with
+`parallel=4` and 5 with `parallel=8`, for 130 requests. Requesting fewer
+`properties` helps most. Uneven record sizes, changes during the load and
+retries add requests, so leave room in a fixed budget.
+
+**Range bounds.** To find where a block ends, the load asks for a single id:
+`page=<n>&pageSize=1&properties=id&sort=id` together with your filters and
+`id-gt`. `n` is the number of rows the block will have, so it is never higher
+than `block_rows`. This happens about once per block; the last block needs
+none. The server has to honour `sort`, `page` and `pageSize`. If it refuses a
+high page number or answers with an empty page although rows are left, the load
+goes on with lower numbers, and so with smaller blocks, down to `page_size`.
+If that is refused too, the error names `block_rows`: set it to the highest
+page number the server accepts. 401, 403 and 429 are never treated this way.
+
+**Requests left behind.** With `max_seconds`, every request runs in a
+background thread of its own, because `requests` cannot give up a request whose
+headers are still missing. At the time limit the load ends in any case, and the
+slots of the concurrency controller are free at once.
+
+- With the client's own session the connection is shut down at the limit and
+  its thread ends right away, also behind an HTTP or SOCKS proxy. Only a
+  connection that is still being opened lasts longer: each step of that is
+  limited by the connect timeout, which is cut to the remaining time, and a slow
+  name lookup by the operating system alone. Such a connection is closed as soon
+  as it is open, without sending the request.
+- With a caller-owned `session=`, or an adapter you mounted on `client.session`,
+  this is not possible, because weclappy does not replace your connections. Each
+  load that hits the limit can leave up to `parallel` threads and connections
+  behind. They end when the server finishes the headers, closes the connection,
+  or is silent for longer than the read timeout, which is cut to the remaining
+  time as well. A server that keeps trickling headers can hold them longer, and
+  `client.close()` does not close a session it does not own.
+
+**Connections.** Every load opens connections of its own and closes them at its
+end, also after a refused request or a dropped connection. It shares them
+neither with other calls of the client nor with another load that runs at the
+same time, so a time limit never interrupts a request outside its load. Headers,
+cookies, authentication, TLS verification, proxies, timeouts and retries are
+those of the client; `pool_connections` and `pool_maxsize` apply to each load.
+`client.close()` also closes the connections of loads that are still running or
+were left unfinished.
+
+A caller-owned `session=` is used exactly as it is, with its own adapters and
+connections. Loads then share them with everything else that uses the session,
+and nothing is ever shut down at a time limit. The same holds for an adapter you
+mounted on `client.session` yourself.
+
+See [`examples/export_with_id_ranges.py`](https://github.com/Wals-pro/weclappy/blob/main/examples/export_with_id_ranges.py)
+for a resumable export into SQLite.
+
 ### `count`
 
 ```python
@@ -632,8 +821,8 @@ weclappy logs through the standard `logging` module under the names
 | `[API_QUEUE]` | INFO | `wait_ms`, wait reason, correlation id |
 
 Log records and metrics never contain the API key, query strings or bodies.
-Exception messages do include up to 4000 characters of the error response
-body, and an exception's `response.request.headers` still carries the
+Exception messages (except those of `iter_id_ranges`) do include up to 4000
+characters of the error response body, and an exception's `response.request.headers` still carries the
 `AuthenticationToken` header. Do not serialise raw `requests` objects into
 error reporters.
 
@@ -682,6 +871,7 @@ client = Weclapp.for_tenant(
 ```text
 WeclappError
 ├── WeclappConcurrencyTimeoutError     no read permit before the client timeout
+├── WeclappBudgetExceededError         RequestBudget used up: .limit is "requests" or "seconds"
 └── WeclappAPIError                    any failed request (response attached when there is one)
     ├── WeclappTransportError          no response: .request_sent, .outcome_unknown
     ├── WeclappRateLimitError          429 (reads: after the rate-limit budget)
@@ -691,7 +881,9 @@ WeclappError
     ├── WeclappRequestTimeoutError     400 request_timeout
     ├── WeclappAuthenticationError     401, 403
     ├── WeclappRedirectError           3xx (never followed)
+    ├── WeclappResponseTooLargeError   body above max_response_bytes: .limit
     └── WeclappPaginationError         duplicate ids, shortfall, max_records exceeded
+        └── WeclappRangeError          iter_id_ranges could not confirm a range
 ```
 
 `except WeclappAPIError` still catches everything request-related. Every
@@ -743,8 +935,8 @@ All arguments after `api_key` are keyword-only.
 | `before_request` | `None` | Hook called with `OutgoingRequest` before every attempt. |
 | `on_response` | `None` | Hook called with `RequestMetrics` after every attempt. |
 | `user_agent` | `weclappy/<version>` | `User-Agent` header. |
-| `pool_connections` | `100` | Connection pools of the default adapter. |
-| `pool_maxsize` | `100` | Connections per pool of the default adapter. |
+| `pool_connections` | `100` | Connection pools of the default adapter, and of each `iter_id_ranges` load. |
+| `pool_maxsize` | `100` | Connections per pool, likewise. |
 | `slow_threshold_ms` | `2000` | Requests at or above this duration log as `[API_SLOW]` and count as slow. |
 
 `ConcurrencySettings` (for a custom controller): `max_concurrency=10`,

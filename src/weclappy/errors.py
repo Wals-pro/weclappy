@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     import requests
@@ -24,14 +24,17 @@ __all__ = [
     "TRANSIENT_STATUS_CODES",
     "WeclappAPIError",
     "WeclappAuthenticationError",
+    "WeclappBudgetExceededError",
     "WeclappConcurrencyTimeoutError",
     "WeclappError",
     "WeclappNotFoundError",
     "WeclappOptimisticLockError",
     "WeclappPaginationError",
+    "WeclappRangeError",
     "WeclappRateLimitError",
     "WeclappRedirectError",
     "WeclappRequestTimeoutError",
+    "WeclappResponseTooLargeError",
     "WeclappTransportError",
     "WeclappValidationError",
     "problem_type_suffix",
@@ -295,7 +298,14 @@ class WeclappTransportError(WeclappAPIError):
 
 
 class WeclappRateLimitError(WeclappAPIError):
-    """weclapp answered 429 after queueing the request."""
+    """weclapp answered 429 after queueing the request.
+
+    Attributes:
+        wait_seconds: How long to stay away before the next request. Set by
+            :meth:`weclappy.Weclapp.iter_id_ranges`, otherwise ``None``.
+    """
+
+    wait_seconds: float | None = None
 
 
 class WeclappNotFoundError(WeclappAPIError):
@@ -328,6 +338,36 @@ class WeclappPaginationError(WeclappAPIError):
     Raised for duplicate ids between pages, for a shortfall against the
     pre-fetch count, and when ``max_records`` would be exceeded.
     """
+
+
+class WeclappRangeError(WeclappPaginationError):
+    """An id range could not be confirmed, or weclapp's answer contradicts the request.
+
+    The range is not delivered. Resume from the last checkpoint.
+    """
+
+
+class WeclappResponseTooLargeError(WeclappAPIError):
+    """A response body exceeded ``max_response_bytes`` and was not read to the end."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"weclapp response exceeds the limit of {limit} bytes")
+        self.limit = limit
+
+
+class WeclappBudgetExceededError(WeclappError):
+    """A :class:`~weclappy.RequestBudget` is used up; no further request was sent.
+
+    Not a :class:`WeclappAPIError`: the caller's own limit ended the work,
+    not a failed request.
+
+    Attributes:
+        limit: ``"requests"`` or ``"seconds"``.
+    """
+
+    def __init__(self, limit: Literal["requests", "seconds"]) -> None:
+        super().__init__(f"request budget used up: no {limit} left")
+        self.limit: Literal["requests", "seconds"] = limit
 
 
 class WeclappConcurrencyTimeoutError(WeclappAPIError):
